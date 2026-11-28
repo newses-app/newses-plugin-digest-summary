@@ -1,6 +1,7 @@
 import { definePlugin, DIGEST_LIMITS } from '@newses/plugin-api';
-import { API_HOST, clientFor, failureText } from './claude.js';
 import { compose, estimate } from './digest.js';
+import { providerFor } from './providers/index.js';
+import { API_HOST } from './providers/anthropic.js';
 import { instanceSettings, userSettings } from './settings.js';
 import { usedThisMonth } from './usage.js';
 
@@ -9,42 +10,71 @@ const MARGIN_MS = 3_000;
 
 const formatted = (tokens: number) => new Intl.NumberFormat('en').format(tokens);
 
+/** The host a self-hosted Ollama has on the Docker network of the plugin's compose example. */
+const OLLAMA_HOST = 'ollama';
+
 /**
  * Opens each user's email digest with an overview of what their unread articles are about, in
  * topic sections whose points link the articles they draw on, written by Claude through the
- * Anthropic API from the titles and excerpts of every unread article the digest counts, of the
- * feeds the user chooses, with the sections, length, style, and instructions the user chooses.
+ * Anthropic API or by a self-hosted model (Ollama, or a server with the OpenAI chat completions
+ * API) from the titles and excerpts of the unread articles the digest counts, of the feeds the
+ * user chooses, with the sections, length, style, and instructions the user chooses.
  */
 export default definePlugin({
   id: 'digest-summary',
   // Keep in step with package.json; a test checks they match.
-  version: '0.2.0',
-  apiVersion: '^0.1.2',
+  version: '0.3.0',
+  apiVersion: '^0.1.3',
   scopes: ['user'],
-  hosts: [API_HOST],
+  hosts: [API_HOST, OLLAMA_HOST],
   settings: { instance: instanceSettings, user: userSettings },
   messages: {
     en: {
       name: 'Digest summary',
       description:
-        'Opens your email digest with an overview of what your unread articles are about, written by Claude: a lead on their common themes, then topic sections whose points link the articles they draw on. The title, feed name, and first lines of the unread articles of the feeds you choose go to Anthropic (api.anthropic.com) with the server’s API key, under Anthropic’s commercial terms, with your sections and instructions. Articles from feeds with a login, and pages you published, are never sent, nor are links.',
+        'Opens your email digest with an overview of what your unread articles are about, written by an AI model: a lead on their common themes, then topic sections whose points link the articles they draw on. The title, feed name, and first lines of the unread articles of the feeds you choose go, with your sections and instructions, to the model the server’s admin chose: Claude through Anthropic (api.anthropic.com), with the server’s API key under Anthropic’s commercial terms, or a model the server’s operator runs, at the address the admin set. Articles from feeds with a login, and pages you published, are never sent, nor are links.',
+      'settings.provider': 'Model from',
+      'settings.provider.hint':
+        'Anthropic bills each request to the API key. A self-hosted model runs on a server you run, such as the Ollama of the plugin’s Docker example, and needs its host approved above.',
+      'settings.provider.option.anthropic': 'Anthropic (Claude)',
+      'settings.provider.option.ollama': 'Ollama, self-hosted',
+      'settings.provider.option.openai':
+        'Self-hosted server with the OpenAI API (llama.cpp, vLLM, LM Studio…)',
       'settings.apiKey': 'Anthropic API key',
       'settings.apiKey.hint':
-        'From the Claude Console (platform.claude.com), under API keys. Every request is billed to it. Stored as a secret.',
-      'settings.model': 'Model',
+        'From the Claude Console (platform.claude.com), under API keys: every request is billed to it. Sent only to Anthropic. Stored as a secret.',
+      'settings.model': 'Claude model',
       'settings.model.hint': 'Opus writes best, Haiku costs least.',
       'settings.model.option.claude-opus-5-5': 'Claude Opus 5.5',
       'settings.model.option.claude-sonnet-5-5': 'Claude Sonnet 5.5',
       'settings.model.option.claude-haiku-5-5': 'Claude Haiku 5.5',
-      'settings.effort': 'Effort',
+      'settings.effort': 'Claude effort',
       'settings.effort.hint':
-        'How much the model thinks before it writes; more costs more tokens and takes longer, and a digest waits at most five minutes.',
+        'How much Claude thinks before it writes; more costs more tokens and takes longer, and a digest waits at most five minutes.',
       'settings.effort.option.low': 'Low',
       'settings.effort.option.medium': 'Medium',
       'settings.effort.option.high': 'High',
+      'settings.baseUrl': 'Self-hosted server’s URL',
+      'settings.baseUrl.hint':
+        'Ollama’s, such as http://ollama:11434; or the OpenAI API’s, ending in /v1, such as http://llama:8080/v1. Its host must be approved above, and, on a private network, listed in the server’s PLUGIN_TRUSTED_HOSTS.',
+      'settings.localApiKey': 'Self-hosted server’s key',
+      'settings.localApiKey.hint':
+        'Only if the server asks for one, such as a server with the OpenAI API started with a key, or an Ollama behind a proxy that checks a bearer token. Sent as a bearer token. Stored as a secret.',
+      'settings.localModel': 'Self-hosted model',
+      'settings.localModel.hint':
+        'As the server names it, such as qwen3:8b on Ollama. Pull it there first; Send test checks it.',
+      'settings.contextTokens': 'Context, in tokens',
+      'settings.contextTokens.hint':
+        'What the model reads and writes in one request: the newest articles that fit are read, in up to 6 requests and one more for the overview. Sent to Ollama with each request; a server with the OpenAI API must be started with at least this much (llama.cpp’s -c). More reads more articles, takes more memory, and takes longer.',
+      'settings.parallelRequests': 'Requests at once',
+      'settings.parallelRequests.hint':
+        'Parts of a large digest read together. Keep to what the server runs at once (Ollama’s OLLAMA_NUM_PARALLEL), or they wait their turn.',
+      'settings.thinking': 'Let the self-hosted model think first',
+      'settings.thinking.hint':
+        'For Ollama models that think, such as Qwen 3: the model thinks before writing the overview (parts of a large digest are read without), from the answer’s room and time, so overviews take longer. Off by default, which writes faster.',
       'settings.monthlyTokens': 'Tokens a month, for the server',
       'settings.monthlyTokens.hint':
-        'Once used, no more overviews are written until the month ends (UTC). Send test shows how many are used.',
+        'Once used, no more overviews are written until the month ends (UTC). Self-hosted models count too. Send test shows how many are used.',
       'settings.userMonthlyTokens': 'Tokens a month, for each user',
       'settings.userMonthlyTokens.hint':
         'A digest of 1,000 unread articles reads about 100,000 tokens.',
@@ -73,18 +103,19 @@ export default definePlugin({
       'settings.lead': 'Open with a lead on the common themes',
       'settings.instructions': 'Your instructions',
       'settings.instructions.hint':
-        'What to focus on, leave out, or how to write, such as “Skip celebrity news; explain jargon.” Up to 1,000 characters, sent to Anthropic with your articles. They cannot change what is sent or the overview’s format.',
+        'What to focus on, leave out, or how to write, such as “Skip celebrity news; explain jargon.” Up to 1,000 characters, sent to the model with your articles. They cannot change what is sent or the overview’s format.',
       'action.estimate': 'Estimate cost',
       'action.estimate.hint':
-        'What the overview of a test digest of your unread articles from the last day would cost now, without sending it.',
+        'What the overview of a test digest of your unread articles from the last day would read and cost now, and with a self-hosted model how long it would take, without sending it.',
     },
   },
   hooks: {
     'digest.compose': {
       async run(input, context) {
         const started = Date.now();
+        const provider = providerFor(context.settings, context.fetch);
         const { overview, sections, outcome } = await compose({
-          client: clientFor(context.settings, context.fetch),
+          provider,
           settings: context.settings,
           userSettings: context.userSettings ?? userSettings.parse({}),
           input,
@@ -95,24 +126,20 @@ export default definePlugin({
           deadline: started + DIGEST_LIMITS.timeoutSeconds * 1000 - MARGIN_MS,
           now: () => new Date(),
         });
-        context.logger.info('digest composed', { outcome });
+        context.logger.info('digest composed', { outcome, provider: provider.name });
         return { overview, sections };
       },
     },
     test: {
       async run(context) {
-        const client = clientFor(context.settings, context.fetch);
-        try {
-          await client.models.retrieve(context.settings.model, null, { signal: context.signal });
-        } catch (error) {
-          return { ok: false, message: failureText(error) };
-        }
+        const checked = await providerFor(context.settings, context.fetch).check(context.signal);
+        if (!checked.ok) return checked;
         const now = new Date();
         const server = await usedThisMonth(context.storage, now);
         const mine = context.userStorage ? await usedThisMonth(context.userStorage, now) : 0;
         return {
           ok: true,
-          message: `The API key works with ${context.settings.model}. Tokens this month: yours ${formatted(mine)} of ${formatted(context.settings.userMonthlyTokens)}, the server's ${formatted(server)} of ${formatted(context.settings.monthlyTokens)}.`,
+          message: `${checked.message} Tokens this month: yours ${formatted(mine)} of ${formatted(context.settings.userMonthlyTokens)}, the server's ${formatted(server)} of ${formatted(context.settings.monthlyTokens)}.`,
         };
       },
     },
@@ -125,6 +152,7 @@ export default definePlugin({
         ok: true,
         message: digest
           ? await estimate({
+              provider: providerFor(context.settings, context.fetch),
               settings: context.settings,
               userSettings: context.userSettings ?? userSettings.parse({}),
               input: digest,

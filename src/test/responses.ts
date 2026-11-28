@@ -1,6 +1,7 @@
 /*
  * Messages API responses as the API returns them, for the fake API: an answer, a refusal, an
- * answer from a fallback model after a refusal, and an answer cut off at max_tokens.
+ * answer from a fallback model after a refusal, and an answer cut off at max_tokens. Then
+ * Ollama's and the OpenAI API's chat answers.
  */
 
 const usage = (input: number, output: number) => ({
@@ -84,3 +85,55 @@ export const cutOff = {
   stop_details: null,
   usage: usage(900, 8000),
 };
+
+/**
+ * Ollama's `/api/chat` answer, not streamed, with `answer` as its JSON text: `stop`, or `length`
+ * when cut off at `num_predict`; reading at 1,000 tokens a second, writing at 50.
+ */
+export function ollamaAnswered(
+  answer: unknown,
+  tokens: { input: number; output: number },
+  doneReason: 'stop' | 'length' = 'stop',
+) {
+  return {
+    model: 'qwen3:8b',
+    created_at: '2026-11-27T08:00:00.000000Z',
+    message: { role: 'assistant', content: JSON.stringify(answer) },
+    done_reason: doneReason,
+    done: true,
+    total_duration: 5_000_000_000,
+    load_duration: 10_000_000,
+    prompt_eval_count: tokens.input,
+    prompt_eval_duration: tokens.input * 1_000_000,
+    eval_count: tokens.output,
+    eval_duration: tokens.output * 20_000_000,
+  };
+}
+
+/** The OpenAI API's chat completion with `answer` as its JSON text, with usage or without. */
+export function completed(
+  answer: unknown,
+  tokens: { input: number; output: number } | null,
+  finishReason: 'stop' | 'length' | 'content_filter' = 'stop',
+) {
+  return {
+    id: 'chatcmpl-fake',
+    object: 'chat.completion',
+    created: 1_795_000_000,
+    model: 'qwen3:8b',
+    choices: [
+      {
+        index: 0,
+        message: { role: 'assistant', content: JSON.stringify(answer) },
+        finish_reason: finishReason,
+      },
+    ],
+    ...(tokens && {
+      usage: {
+        prompt_tokens: tokens.input,
+        completion_tokens: tokens.output,
+        total_tokens: tokens.input + tokens.output,
+      },
+    }),
+  };
+}

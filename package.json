@@ -1,7 +1,7 @@
 {
   "name": "@newses/plugin-digest-summary",
-  "version": "0.2.0",
-  "description": "A Newses plugin that opens your email digest with an overview of the common themes of your unread articles, written by Claude",
+  "version": "0.3.0",
+  "description": "A Newses plugin that opens your email digest with an overview of the common themes of your unread articles, written by Claude or a self-hosted model (Ollama, llama.cpp, vLLM\u2026)",
   "license": "AGPL-3.0-or-later",
   "repository": {
     "type": "git",
@@ -12,7 +12,10 @@
     "newses-plugin",
     "digest",
     "claude",
-    "anthropic"
+    "anthropic",
+    "ollama",
+    "llm",
+    "self-hosted"
   ],
   "type": "module",
   "exports": {
@@ -38,12 +41,12 @@
     "prepack": "npm run build"
   },
   "peerDependencies": {
-    "@newses/plugin-api": "^0.1.2",
+    "@newses/plugin-api": "^0.1.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@newses/plugin-api": "^0.1.2",
+    "@newses/plugin-api": "^0.1.3",
     "@types/node": "^24.19.1",
     "eslint": "^10.12.0",
     "eslint-config-prettier": "^10.1.8",

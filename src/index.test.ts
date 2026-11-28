@@ -8,20 +8,30 @@ import {
   runTest,
 } from '@newses/plugin-api/testing';
 import { describe, expect, it, vi } from 'vitest';
-import { clientFor } from './claude.js';
 import { compose, estimateTokens, PART_TOKENS, partsOf, planOf } from './digest.js';
 import plugin from './index.js';
 import {
+  LENGTH_LIMITS,
   MERGE_SYSTEM,
   OVERVIEW_SYSTEM,
   PART_SYSTEM,
   partFormat,
+  readPart,
+  readSections,
   sectionsFormat,
 } from './prompts.js';
 import { costOf, dollars, tokensIn } from './prices.js';
+import { providerFor } from './providers/index.js';
 import { DEFAULT_SECTIONS, instanceSettings, userSettings } from './settings.js';
 import { FakeApi } from './test/fake-api.js';
-import { answered, cutOff, fellBack, refused } from './test/responses.js';
+import {
+  answered,
+  completed,
+  cutOff,
+  fellBack,
+  ollamaAnswered,
+  refused,
+} from './test/responses.js';
 import { monthOf } from './usage.js';
 
 const SETTINGS = { apiKey: 'sk-ant-api03-test' };
@@ -108,21 +118,41 @@ describe('digest summary plugin', () => {
       version: string;
     };
     expect(plugin.version).toBe(pkg.version);
-    expect(plugin.hosts).toEqual(['api.anthropic.com']);
+    expect(plugin.hosts).toEqual(['api.anthropic.com', 'ollama']);
     expect(Object.keys(plugin.hooks)).toEqual(['digest.compose', 'test']);
     expect(Object.keys(plugin.actions ?? {})).toEqual(['estimate']);
   });
 
-  it('defaults to Opus 5.5 at low effort and budgets, and each user to all their feeds in the default sections', () => {
+  it('defaults to Anthropic with Opus 5.5 at low effort and budgets, and each user to all their feeds in the default sections', () => {
     expect(instanceSettings.parse(SETTINGS)).toEqual({
       ...SETTINGS,
+      provider: 'anthropic',
       model: 'claude-opus-5-5',
       effort: 'low',
+      localModel: 'qwen3:8b',
+      contextTokens: 16_384,
+      parallelRequests: 1,
+      thinking: false,
       monthlyTokens: 10_000_000,
       userMonthlyTokens: 1_000_000,
       allowInstructions: true,
     });
-    expect(instanceSettings.safeParse({}).success).toBe(false);
+    // No URL by default: an admin could not save one on a host they have not approved.
+    expect(instanceSettings.parse(SETTINGS)).not.toHaveProperty('baseUrl');
+    expect(instanceSettings.safeParse({}).error?.issues).toEqual([
+      expect.objectContaining({ path: ['apiKey'] }),
+    ]);
+    expect(instanceSettings.safeParse({ provider: 'ollama' }).error?.issues).toEqual([
+      expect.objectContaining({ path: ['baseUrl'] }),
+    ]);
+    expect(
+      instanceSettings.safeParse({ provider: 'openai', baseUrl: 'http://llama:8080/v1' }).success,
+    ).toBe(true);
+    expect(
+      instanceSettings
+        .safeParse({ provider: 'ollama', baseUrl: 'x', contextTokens: 4096 })
+        .error?.issues.map((issue) => issue.path[0]),
+    ).toEqual(['baseUrl', 'contextTokens']);
     expect(userSettings.parse({})).toEqual({
       feedChoice: 'all',
       feeds: [],
@@ -245,7 +275,7 @@ Write: an overview of this daily digest. The digest has 5 unread articles; these
 <section name="AI &amp; chips">Models, GPUs</section>
 <section name="Other"></section>
 </sections>
-<length>At most 2 points a section, each at most 30 words.</length>
+<length>Up to 2 points a section, each about one story, the most widely covered first. Each point one sentence on its story, at most 30 words: shorter when the story has less to say. When a section has more stories than 2, its last point may instead be a roundup of the next most widely covered: "Also:" in the language named, then a few words on each story, separated by semicolons, citing an article for each; leave out what still does not fit.</length>
 <lead>No lead: leave it empty.</lead>
 <instructions>
 Skip &lt;celebrity&gt; news.
@@ -383,7 +413,7 @@ Skip &lt;celebrity&gt; news.
     api.messages.push('hang');
     const started = Date.now();
     const result = await compose({
-      client: clientFor(SETTINGS, api.fetch),
+      provider: providerFor(instanceSettings.parse(SETTINGS), api.fetch),
       settings: instanceSettings.parse(SETTINGS),
       userSettings: userSettings.parse({}),
       input: digestOf([article(1, tech)]),
@@ -427,6 +457,14 @@ const many = (feed: DigestEntry['feed'], from: number, count: number) =>
     }),
   );
 
+/** Articles the first part of a digest read by Claude in parts holds. */
+const firstPartOf = (entries: DigestEntry[]) =>
+  planOf(
+    digestOf(entries),
+    instanceSettings.parse(SETTINGS),
+    userSettings.parse({}),
+  )?.parts?.[0]?.reduce((n, piece) => n + piece.articles.length, 0) ?? 0;
+
 /** A part's answer, the overview's points, and its sections, of the tech feed's first report. */
 const chipsPart = partAnswer([
   { section: 'Technology', themes: [{ theme: 'Chips', articles: 150, refs: ['a1'] }] },
@@ -437,45 +475,67 @@ const chipsSections = [
 ];
 
 describe('large digests', () => {
-  it('packs feeds into parts, splitting only a feed larger than a part', () => {
-    const feeds = [
-      {
-        feed: 'A',
-        articles: Array.from({ length: 3 }, () => ({
-          ref: 'a1',
-          title: 'a',
-          excerpt: 'x'.repeat(300),
-        })),
-      },
-      {
-        feed: 'B',
-        articles: Array.from({ length: 2 }, () => ({
-          ref: 'a1',
-          title: 'b',
-          excerpt: 'x'.repeat(300),
-        })),
-      },
-      {
-        feed: 'C',
-        articles: Array.from({ length: 7 }, () => ({
-          ref: 'a1',
-          title: 'c',
-          excerpt: 'x'.repeat(300),
-        })),
-      },
-    ];
-    const size = estimateTokens(
-      `<article ref="a1"><title>a</title><start>${'x'.repeat(300)}</start>`,
-    );
-    const parts = partsOf(feeds, size * 5);
-    expect(parts.map((part) => part.map((piece) => [piece.feed, piece.articles.length]))).toEqual([
+  /** A feed of `count` articles of the same size. */
+  const feedOf = (feed: string, count: number) => ({
+    feed,
+    articles: Array.from({ length: count }, () => ({
+      ref: 'a1',
+      title: 'a',
+      excerpt: 'x'.repeat(300),
+    })),
+  });
+  const size = estimateTokens(
+    `<article ref="a1"><title>a</title><start>${'x'.repeat(300)}</start>`,
+  );
+  const shape = (parts: ReturnType<typeof partsOf>) =>
+    parts.map((part) => part.map((piece) => [piece.feed, piece.articles.length]));
+
+  it('packs feeds into as few parts as they take, of about the same size', () => {
+    // 12 articles, 5 a part at most: 3 parts of 4, feed B going on in the next part.
+    expect(shape(partsOf([feedOf('A', 3), feedOf('B', 2), feedOf('C', 7)], size * 5))).toEqual([
       [
         ['A', 3],
-        ['B', 2],
+        ['B', 1],
       ],
-      [['C', 5]],
-      [['C', 2]],
+      [
+        ['B', 1],
+        ['C', 3],
+      ],
+      [['C', 4]],
     ]);
+  });
+
+  it('keeps a feed whole when it stays within a tenth over its part’s share', () => {
+    // 20 articles, 10 a part at most: 2 parts of 10; B's 1 joins A's 9 whole, as does D's 1.
+    expect(
+      shape(partsOf([feedOf('A', 9), feedOf('B', 1), feedOf('C', 9), feedOf('D', 1)], size * 10)),
+    ).toEqual([
+      [
+        ['A', 9],
+        ['B', 1],
+      ],
+      [
+        ['C', 9],
+        ['D', 1],
+      ],
+    ]);
+  });
+
+  it('leaves no part nearly empty when a small feed comes before a large one', () => {
+    // As a real digest came: 2 articles, then 78 of one feed, then many small feeds.
+    const feeds = [
+      feedOf('Science', 2),
+      feedOf('Post', 78),
+      feedOf('Week', 37),
+      ...Array.from({ length: 30 }, (_, i) => feedOf(`Small ${String(i)}`, 4)),
+    ];
+    const limit = size * 60;
+    const parts = partsOf(feeds, limit);
+    const sizes = parts.map((part) => part.reduce((n, piece) => n + piece.articles.length, 0));
+    expect(sizes.reduce((a, b) => a + b, 0)).toBe(237);
+    expect(parts).toHaveLength(Math.ceil(237 / 60));
+    expect(Math.min(...sizes)).toBeGreaterThanOrEqual(Math.max(...sizes) / 2);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(60);
   });
 
   it('reads a digest too large for one request in parts, then writes the overview from their themes', async () => {
@@ -579,14 +639,14 @@ Write: an overview of this daily digest. The digest has 300 unread articles.
       answered(overviewAnswer('Chips.', chipsPoints), TOKENS),
     );
     const { value, context } = await run(digestOf(entries));
+    const first = firstPartOf(entries);
     expect(value).toEqual({
-      overview:
-        'Chips.\n\nThis overview covers 150 of 300 articles: of the 2 parts they were read in, 1 failed.',
+      overview: `Chips.\n\nThis overview covers ${String(first)} of 300 articles: of the 2 parts they were read in, 1 failed.`,
       sections: chipsSections,
     });
     expect(outcomeOf(context.logs)).toBe('partial');
     expect(userTurn(api.messageBodies[2])).toBe(`Language: en
-Write: an overview of this daily digest. The digest has 300 unread articles; these themes are from 150 of them.
+Write: an overview of this daily digest. The digest has 300 unread articles; these themes are from ${String(first)} of them.
 
 <parts>
 <part number="1">
@@ -607,7 +667,9 @@ Write: an overview of this daily digest. The digest has 300 unread articles; the
       answered(overviewAnswer('Lead', chipsPoints), TOKENS),
     );
     const { value } = await run(digestOf(entries), { userSettings: { lead: false } });
-    expect(value?.overview).toMatch(/^This overview covers 150 of 300 articles/);
+    expect(value?.overview).toMatch(
+      new RegExp(`^This overview covers ${String(firstPartOf(entries))} of 300 articles`),
+    );
     expect(value?.sections).toEqual(chipsSections);
   });
 
@@ -622,7 +684,7 @@ Write: an overview of this daily digest. The digest has 300 unread articles; the
       answered(overviewAnswer('Chips.', chipsPoints), TOKENS),
     );
     const result = await compose({
-      client: clientFor(SETTINGS, api.fetch),
+      provider: providerFor(instanceSettings.parse(SETTINGS), api.fetch),
       settings: instanceSettings.parse(SETTINGS),
       userSettings: userSettings.parse({}),
       input: digestOf(entries),
@@ -639,8 +701,7 @@ Write: an overview of this daily digest. The digest has 300 unread articles; the
       now: () => new Date(),
     });
     expect(result).toEqual({
-      overview:
-        'Chips.\n\nThis overview covers 150 of 450 articles: of the 3 parts they were read in, 1 ran out of time and 1 failed.',
+      overview: `Chips.\n\nThis overview covers ${String(firstPartOf(entries))} of 450 articles: of the 3 parts they were read in, 1 ran out of time and 1 failed.`,
       sections: chipsSections,
       outcome: 'partial',
     });
@@ -738,7 +799,7 @@ describe('estimate cost', () => {
       userSettings: { feedChoice: 'only', feeds: [9] },
     });
     expect(only.value.message).toContain('A test digest now: 1 article in 1 request');
-    expect(only.value.message).toContain('tokens, about $0.10.');
+    expect(only.value.message).toContain('tokens, about $0.11.');
     const none = await estimateOf(context, digest, {
       userSettings: { feedChoice: 'only', feeds: [77] },
     });
@@ -767,5 +828,570 @@ describe('prices', () => {
     expect(costOf('claude-haiku-5-5', [part, part])).toBeCloseTo(0.02);
     expect(costOf('claude-haiku-5-5', [{ ...part, input: 100_001 }])).toBeCloseTo(0.05);
     expect([dollars(0.953), dollars(0.004)]).toEqual(['about $0.95', 'less than $0.01']);
+  });
+});
+
+const OLLAMA = { provider: 'ollama', baseUrl: 'http://ollama:11434' };
+const OPENAI = { provider: 'openai', baseUrl: 'http://llm.lan:8080/v1/' };
+const quiet = {
+  debug: () => undefined,
+  info: () => undefined,
+  warn: () => undefined,
+  error: () => undefined,
+};
+
+/** The system message and user turn of a chat request, as both self-hosted APIs take them. */
+const chatTurns = (body: Record<string, unknown> | null | undefined) =>
+  (body?.messages as { role: string; content: string }[] | undefined) ?? [];
+
+describe('self-hosted models', () => {
+  it('writes the overview with Ollama, giving the context, the format, and the output it may take', async () => {
+    const { api, storage, userStorage, run } = setup();
+    api.chats.push(
+      ollamaAnswered(
+        overviewAnswer('A busy day.', [
+          { section: 'Technology', points: [{ text: 'Chips are faster.', refs: ['a1'] }] },
+        ]),
+        { input: 900, output: 200 },
+      ),
+    );
+    const { value, context } = await run(digestOf([article(1, tech)]), {
+      settings: OLLAMA,
+      userSettings: { instructions: 'Explain jargon.' },
+    });
+    expect(value).toEqual({
+      overview: 'A busy day.',
+      sections: [
+        {
+          heading: 'Technology',
+          list: false,
+          items: [{ text: 'Chips are faster.', entries: [1] }],
+        },
+      ],
+    });
+    expect(outcomeOf(context.logs)).toBe('written');
+    expect(api.requests.map((r) => r.path)).toEqual(['/api/chat']);
+    const [body] = api.bodiesTo('/api/chat');
+    expect(body).toMatchObject({
+      model: 'qwen3:8b',
+      stream: false,
+      think: false,
+      truncate: false,
+      format: sectionsFormat(NAMES).schema,
+      options: { num_ctx: 16_384, num_predict: 4_000 },
+    });
+    const [system, user] = chatTurns(body);
+    expect(system?.role).toBe('system');
+    expect(system?.content.startsWith(OVERVIEW_SYSTEM)).toBe(true);
+    expect(system?.content).toContain('<instructions>\nExplain jargon.\n</instructions>');
+    expect(user?.content).toContain('<title>Story 1</title>');
+    expect(JSON.stringify(body)).not.toContain('cache_control');
+    // The Anthropic key the admin set before is never sent elsewhere.
+    expect(api.requests[0]?.headers.has('authorization')).toBe(false);
+    // Its tokens count against the budgets; its speed is kept for estimates.
+    expect(await storage.get(MONTH)).toBe(1_100);
+    expect(await userStorage.get(MONTH)).toBe(1_100);
+    expect(await storage.get('speed')).toEqual({ prompt: 1_000, output: 50 });
+  });
+
+  it('sends a key to an Ollama behind a proxy only when one is set', async () => {
+    const api = new FakeApi();
+    api.chats.push(ollamaAnswered(overviewAnswer('Lead.'), { input: 10, output: 10 }));
+    const settings = { ...OLLAMA, baseUrl: 'https://llm.example', localApiKey: 'proxy-token' };
+    await runHook(plugin, 'digest.compose', digestOf([article(1, tech)]), {
+      settings,
+      hosts: ['llm.example'],
+      fetch: api.fetch,
+    });
+    expect(await runTest(plugin, { settings, hosts: ['llm.example'], fetch: api.fetch })).toEqual(
+      expect.objectContaining({ value: expect.objectContaining({ ok: true }) as unknown }),
+    );
+    expect(api.requests.map((r) => [r.path, r.headers.get('authorization')])).toEqual([
+      ['/api/chat', 'Bearer proxy-token'],
+      ['/api/show', 'Bearer proxy-token'],
+    ]);
+  });
+
+  it('thinks only when the admin lets it, with room for it', async () => {
+    const { api, run } = setup();
+    api.chats.push(ollamaAnswered(overviewAnswer('Lead.'), { input: 10, output: 10 }));
+    await run(digestOf([article(1, tech)]), {
+      settings: { ...OLLAMA, thinking: true },
+      userSettings: { length: 'brief' },
+    });
+    expect(api.bodiesTo('/api/chat')[0]).toMatchObject({
+      think: true,
+      options: { num_predict: 6_000 },
+    });
+  });
+
+  it('adds nothing when Ollama cuts the answer off or fails', async () => {
+    const { api, run } = setup();
+    api.chats.push(ollamaAnswered(overviewAnswer('Lead.'), { input: 10, output: 4000 }, 'length'));
+    const cut = await run(digestOf([article(1, tech)]), { settings: OLLAMA });
+    expect(cut.value).toEqual(NOTHING);
+    expect(outcomeOf(cut.context.logs)).toBe('invalid');
+    api.chats.push({ status: 500, error: 'model runner has unexpectedly stopped' });
+    const failed = await run(digestOf([article(1, tech)]), { settings: OLLAMA });
+    expect(failed.value).toEqual(NOTHING);
+    expect(outcomeOf(failed.context.logs)).toBe('failed');
+    expect(failed.context.logs).toContainEqual(
+      expect.objectContaining({
+        message: 'digest request failed',
+        fields: expect.objectContaining({
+          provider: 'ollama',
+          error: expect.stringContaining('HTTP 500') as unknown,
+        }) as unknown,
+      }),
+    );
+  });
+
+  it('writes the overview with a server of the OpenAI API, sending the key only when set', async () => {
+    const { api, storage } = setup();
+    const answer = overviewAnswer('Lead.', [
+      { section: 'Science', points: [{ text: 'Rain.', refs: ['a1'] }] },
+    ]);
+    api.completions.push(completed(answer, { input: 700, output: 100 }), completed(answer, null));
+    const options = { settings: OPENAI, hosts: ['llm.lan'] };
+    const keyed = await runHook(plugin, 'digest.compose', digestOf([article(1, weather)]), {
+      ...options,
+      settings: { ...OPENAI, localApiKey: 'local-key' },
+      fetch: api.fetch,
+      storage,
+    });
+    expect(keyed.value?.sections).toEqual([
+      { heading: 'Science', list: false, items: [{ text: 'Rain.', entries: [1] }] },
+    ]);
+    expect(api.requests[0]?.path).toBe('/v1/chat/completions');
+    expect(api.requests[0]?.headers.get('authorization')).toBe('Bearer local-key');
+    expect(api.requests[0]?.body).toMatchObject({
+      model: 'qwen3:8b',
+      max_tokens: 4_000,
+      response_format: {
+        type: 'json_schema',
+        json_schema: { name: 'digest', strict: true, schema: sectionsFormat(NAMES).schema },
+      },
+    });
+    expect(chatTurns(api.requests[0]?.body)[0]?.content.startsWith(OVERVIEW_SYSTEM)).toBe(true);
+    expect(await storage.get(MONTH)).toBe(800);
+    // Without a key, no authorization; without usage, tokens counted by estimate.
+    await runHook(plugin, 'digest.compose', digestOf([article(1, weather)]), {
+      ...options,
+      fetch: api.fetch,
+      storage,
+    });
+    expect(api.requests[1]?.headers.has('authorization')).toBe(false);
+    expect(await storage.get(MONTH)).toBeGreaterThan(1_000);
+  });
+
+  it('adds nothing when the OpenAI API answer is refused or cut off', async () => {
+    const { api } = setup();
+    for (const [answer, outcome] of [
+      [completed(overviewAnswer('Lead.'), { input: 1, output: 1 }, 'content_filter'), 'refused'],
+      [completed(overviewAnswer('Lead.'), { input: 1, output: 1 }, 'length'), 'invalid'],
+    ] as const) {
+      api.completions.push(answer);
+      const { value, context } = await runHook(
+        plugin,
+        'digest.compose',
+        digestOf([article(1, tech)]),
+        { settings: OPENAI, hosts: ['llm.lan'], fetch: api.fetch },
+      );
+      expect(value).toEqual(NOTHING);
+      expect(outcomeOf(context.logs)).toBe(outcome);
+    }
+  });
+
+  it('reads the newest articles its context holds, in at most 6 parts, one at a time', async () => {
+    const { api, run } = setup();
+    const entries = [...many(tech, 1, 150), ...many(weather, 1001, 150), ...many(sport, 2001, 150)];
+    const capacity = { kind: 'context', contextTokens: 16_384, thinking: false } as const;
+    const plan = planOf(
+      digestOf(entries.slice(0, 100), entries.slice(100)),
+      instanceSettings.parse(OLLAMA),
+      userSettings.parse({}),
+      capacity,
+    );
+    expect(plan?.parts?.length).toBe(6);
+    expect(plan?.chosen).toBe(450);
+    const read = plan?.entries.length ?? 0;
+    expect(read).toBeGreaterThan(60);
+    expect(read).toBeLessThan(450);
+    // The newest, in the digest's order, and refs only for them.
+    expect(plan?.entries.map((entry) => entry.id)).toEqual(entries.slice(0, read).map((e) => e.id));
+    expect(plan?.ids.size).toBe(read);
+    for (let i = 0; i < 6; i++)
+      api.chats.push(ollamaAnswered(chipsPart, { input: 9_000, output: 300 }));
+    api.chats.push(
+      ollamaAnswered(overviewAnswer('Chips.', chipsPoints), { input: 2_000, output: 400 }),
+    );
+    const { value } = await run(digestOf(entries.slice(0, 100), entries.slice(100)), {
+      settings: OLLAMA,
+    });
+    expect(value).toEqual({ overview: 'Chips.', sections: chipsSections });
+    expect(api.maxInFlight).toBe(1);
+    const bodies = api.bodiesTo('/api/chat');
+    expect(bodies).toHaveLength(7);
+    expect(chatTurns(bodies[0])[0]?.content.startsWith(PART_SYSTEM)).toBe(true);
+    expect(bodies[0]?.options).toMatchObject({ num_predict: 3_000 });
+    expect(chatTurns(bodies[6])[0]?.content.startsWith(MERGE_SYSTEM)).toBe(true);
+    expect(chatTurns(bodies[6])[1]?.content).toContain(
+      `The digest has 450 unread articles; these are the ${String(read)} newest.`,
+    );
+    // Each part fits the context, its prompt estimated at 3 characters a token.
+    for (const body of bodies.slice(0, 6)) {
+      const text = chatTurns(body)
+        .map((turn) => turn.content)
+        .join('');
+      expect(estimateTokens(text) + 3_000).toBeLessThan(16_384);
+    }
+  });
+
+  /** Parts a self-hosted model with the default context reads these entries in. */
+  const partsFor = (entries: DigestEntry[]) =>
+    planOf(digestOf(entries), instanceSettings.parse(OLLAMA), userSettings.parse({}), {
+      kind: 'context',
+      contextTokens: 16_384,
+      thinking: false,
+    })?.parts?.length ?? 0;
+
+  it('reads no more parts than the request merging them holds', () => {
+    const entries = [...many(tech, 1, 150), ...many(weather, 1001, 150)];
+    const planWith = (contextTokens: number, length: 'brief' | 'detailed' = 'brief') =>
+      planOf(digestOf(entries), instanceSettings.parse(OLLAMA), userSettings.parse({ length }), {
+        kind: 'context',
+        contextTokens,
+        thinking: false,
+      });
+    const small = planWith(8_192);
+    expect(small?.maxParts).toBeGreaterThan(1);
+    expect(small?.maxParts).toBeLessThan(6);
+    expect(small?.parts?.length).toBe(small?.maxParts);
+    // The merge's prompt, with each part's themes, and its output fit the context.
+    const merge = small?.planned.at(-1);
+    expect((merge?.input ?? 0) + (merge?.output ?? 0)).toBeLessThan(8_192);
+    // A detailed overview takes at most half the context, and still leaves room for its parts.
+    const detailed = planWith(8_192, 'detailed');
+    expect(detailed?.output.overview).toBe(4_096);
+    expect(detailed?.maxParts).toBeLessThan(small?.maxParts ?? 0);
+    const last = detailed?.planned.at(-1);
+    expect((last?.input ?? 0) + (last?.output ?? 0)).toBeLessThan(8_192);
+    expect(planWith(65_536)?.maxParts).toBe(6);
+  });
+
+  it('reads parts at once up to the requests the admin allows', async () => {
+    const { api, run } = setup();
+    const entries = [...many(tech, 1, 30), ...many(weather, 1001, 30)];
+    const parts = partsFor(entries);
+    expect(parts).toBeGreaterThan(2);
+    for (let i = 0; i < parts; i++)
+      api.chats.push(ollamaAnswered(chipsPart, { input: 10, output: 10 }));
+    api.chats.push(
+      ollamaAnswered(overviewAnswer('Chips.', chipsPoints), { input: 10, output: 10 }),
+    );
+    await run(digestOf(entries), { settings: { ...OLLAMA, parallelRequests: 2 } });
+    expect(api.bodiesTo('/api/chat')).toHaveLength(parts + 1);
+    expect(api.maxInFlight).toBe(2);
+  });
+
+  it('thinks only to write the overview, reading parts without, when the admin lets it', async () => {
+    const { api, run } = setup();
+    const entries = [...many(tech, 1, 30), ...many(weather, 1001, 30)];
+    const settings = { ...OLLAMA, thinking: true };
+    const plan = planOf(
+      digestOf(entries),
+      instanceSettings.parse(settings),
+      userSettings.parse({}),
+      { kind: 'context', contextTokens: 16_384, thinking: true },
+    );
+    const parts = plan?.parts?.length ?? 0;
+    expect(parts).toBeGreaterThan(1);
+    expect(plan?.output).toEqual({ part: 3_000, overview: 8_000 });
+    for (let i = 0; i < parts; i++)
+      api.chats.push(ollamaAnswered(chipsPart, { input: 10, output: 10 }));
+    api.chats.push(
+      ollamaAnswered(overviewAnswer('Chips.', chipsPoints), { input: 10, output: 10 }),
+    );
+    await run(digestOf(entries), { settings });
+    const bodies = api.bodiesTo('/api/chat');
+    expect(bodies).toHaveLength(parts + 1);
+    for (const body of bodies.slice(0, parts))
+      expect(body).toMatchObject({ think: false, options: { num_predict: 3_000 } });
+    expect(bodies.at(-1)).toMatchObject({ think: true, options: { num_predict: 8_000 } });
+  });
+
+  it('leaves out the parts there was no time to start, saying so', async () => {
+    const { api, storage, userStorage } = setup();
+    const entries = [...many(tech, 1, 30), ...many(weather, 1001, 30)];
+    const parts = partsFor(entries);
+    api.chats.push(
+      ollamaAnswered(chipsPart, { input: 10, output: 10 }),
+      'hang',
+      ollamaAnswered(overviewAnswer('Chips.', chipsPoints), { input: 10, output: 10 }),
+    );
+    const result = await compose({
+      provider: providerFor(instanceSettings.parse(OLLAMA), api.fetch),
+      settings: instanceSettings.parse(OLLAMA),
+      userSettings: userSettings.parse({}),
+      input: digestOf(entries),
+      storage,
+      userStorage,
+      logger: quiet,
+      signal: new AbortController().signal,
+      deadline: Date.now() + 500,
+      now: () => new Date(),
+    });
+    // The first part answered, the second hung until the parts' time ended, the rest never began.
+    expect(api.bodiesTo('/api/chat')).toHaveLength(3);
+    expect(result.outcome).toBe('partial');
+    expect(result.overview).toMatch(
+      new RegExp(
+        `^Chips\\.\\n\\nThis overview covers \\d+ of 60 articles: of the ${String(parts)} parts they were read in, ${String(parts - 1)} ran out of time\\.$`,
+      ),
+    );
+  });
+});
+
+describe('test with a self-hosted model', () => {
+  const testWith = (api: FakeApi, settings: Record<string, unknown>, hosts?: string[]) =>
+    runTest(plugin, { settings, fetch: api.fetch, ...(hosts && { hosts }) });
+
+  it('checks Ollama has the model, with the context and thinking set', async () => {
+    const api = new FakeApi();
+    expect((await testWith(api, OLLAMA)).value).toEqual({
+      ok: true,
+      message:
+        "Ollama at ollama:11434 has qwen3:8b, with 16,384 tokens of context. Tokens this month: yours 0 of 1,000,000, the server's 0 of 10,000,000.",
+    });
+    expect(api.requests[0]).toMatchObject({ path: '/api/show', body: { model: 'qwen3:8b' } });
+    expect((await testWith(api, { ...OLLAMA, contextTokens: 65_536 })).value).toEqual({
+      ok: false,
+      message:
+        'qwen3:8b takes at most 40,960 tokens of context, fewer than the 65,536 set: lower Context.',
+    });
+    api.show = { model_info: {}, capabilities: ['completion'] };
+    expect((await testWith(api, { ...OLLAMA, thinking: true })).value.message).toBe(
+      'qwen3:8b does not think: turn Thinking off.',
+    );
+    api.show = { status: 404, error: "model 'qwen3:8b' not found" };
+    expect((await testWith(api, OLLAMA)).value).toEqual({
+      ok: false,
+      message:
+        'qwen3:8b is not on the Ollama server at ollama:11434: pull it there with `ollama pull qwen3:8b`.',
+    });
+  });
+
+  it('says what to change when the server refuses to reach the host', async () => {
+    const api = new FakeApi();
+    api.refuse = new TypeError('ollama is not approved for the plugin digest-summary');
+    expect((await testWith(api, OLLAMA)).value.message).toBe(
+      'ollama:11434 is not approved for this plugin: add it under Approved hosts',
+    );
+    api.refuse = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('172.18.0.4 is a private address'), {
+        code: 'blocked_address',
+      }),
+    });
+    expect((await testWith(api, OLLAMA)).value.message).toBe(
+      "ollama:11434 is on a private network: the server's operator must add it to PLUGIN_TRUSTED_HOSTS",
+    );
+    api.refuse = new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED') });
+    expect((await testWith(api, OLLAMA)).value.message).toBe(
+      'ollama:11434 could not be reached: connect ECONNREFUSED',
+    );
+  });
+
+  it('checks the OpenAI API server lists the model, and takes the key', async () => {
+    const api = new FakeApi();
+    expect((await testWith(api, OPENAI, ['llm.lan'])).value).toMatchObject({
+      ok: true,
+      message: expect.stringMatching(/^llm\.lan:8080 has qwen3:8b\. Tokens this month/) as unknown,
+    });
+    expect(api.requests[0]?.path).toBe('/v1/models');
+    api.models = ['gemma3:12b', 'llama3.1:8b'];
+    expect((await testWith(api, OPENAI, ['llm.lan'])).value.message).toBe(
+      'llm.lan:8080 has no model qwen3:8b; it has gemma3:12b, llama3.1:8b.',
+    );
+    api.models = { status: 401, error: 'invalid_api_key' };
+    expect((await testWith(api, OPENAI, ['llm.lan'])).value.message).toBe(
+      'llm.lan:8080 refused the API key (HTTP 401): check it in the server’s settings.',
+    );
+  });
+});
+
+describe('estimate with a self-hosted model', () => {
+  it('says what its context holds and that it costs nothing a token, and how long it would take', async () => {
+    const context = setup();
+    const entries = [...many(tech, 1, 150), ...many(weather, 1001, 150)];
+    const digest = digestOf(entries.slice(0, 100), entries.slice(100));
+    const estimateNow = async () =>
+      (
+        await runAction(plugin, 'estimate', {
+          settings: OLLAMA,
+          fetch: context.api.fetch,
+          storage: context.storage,
+          userStorage: context.userStorage,
+          digest,
+        })
+      ).value.message;
+    const first = await estimateNow();
+    expect(context.api.requests).toEqual([]);
+    expect(first).toMatch(
+      /^A test digest now: \d+ articles in 7 requests to qwen3:8b on Ollama, about [\d,]+ tokens: the newest \d+ of 300, as many as 16,384 tokens of context hold in 6 parts\. It runs on your own server, at no charge per token\.$/,
+    );
+    await context.storage.set('speed', { prompt: 2_000, output: 40 });
+    expect(await estimateNow()).toMatch(
+      /at no charge per token\. At the speed it last answered at, it would take up to about \d+ minutes, longer than the 5 minutes a digest waits, so parts would be left out\.$/,
+    );
+    await context.storage.set('speed', { prompt: 50_000, output: 5_000 });
+    expect(await estimateNow()).toMatch(/it would take up to about 1 minute\.$/);
+  });
+});
+
+describe('settings by provider', () => {
+  const shownWhenOf = (name: keyof typeof instanceSettings.shape) =>
+    (instanceSettings.shape[name].meta()?.newses as { shownWhen?: unknown } | undefined)?.shownWhen;
+
+  it("shows each provider's own settings only, and the budgets always", () => {
+    for (const name of ['apiKey', 'model', 'effort'] as const)
+      expect(shownWhenOf(name)).toEqual({ provider: ['anthropic'] });
+    for (const name of [
+      'baseUrl',
+      'localApiKey',
+      'localModel',
+      'contextTokens',
+      'parallelRequests',
+    ] as const)
+      expect(shownWhenOf(name)).toEqual({ provider: ['ollama', 'openai'] });
+    expect(shownWhenOf('thinking')).toEqual({ provider: ['ollama'] });
+    for (const name of [
+      'provider',
+      'monthlyTokens',
+      'userMonthlyTokens',
+      'allowInstructions',
+    ] as const)
+      expect(shownWhenOf(name)).toBeUndefined();
+    // Still secrets and a URL, with the marks shownWhen keeps.
+    expect(instanceSettings.shape.apiKey.unwrap().meta()?.newses).toEqual({ secret: true });
+    expect(instanceSettings.shape.baseUrl.unwrap().meta()?.newses).toEqual({ url: true });
+  });
+});
+
+describe('refs written into text', () => {
+  const ids = new Map([
+    ['a1', 11],
+    ['a2', 12],
+    ['a3', 13],
+  ]);
+
+  it('leaves them out of points, the lead, and themes, citing them instead', () => {
+    const overview = readSections(
+      JSON.stringify({
+        lead: 'Chips and storms (a1, a2).',
+        sections: [
+          {
+            section: 'Technology',
+            heading: 'Technology',
+            points: [
+              { text: 'Chips sell out (a1, a2, a3).', refs: ['a1'] },
+              { text: 'Storms close schools [a3]; more rain (refs: a2) is due.', refs: [] },
+              { text: 'Steak sauce (A1) and (a9) stay, as do (a1, a9).', refs: ['a2'] },
+            ],
+          },
+        ],
+      }),
+      { names: ['Technology'], length: 'standard', ids },
+    );
+    expect(overview).toEqual({
+      lead: 'Chips and storms.',
+      sections: [
+        {
+          heading: 'Technology',
+          points: [
+            { text: 'Chips sell out.', entries: [11, 12, 13] },
+            { text: 'Storms close schools; more rain is due.', entries: [13, 12] },
+            { text: 'Steak sauce (A1) and (a9) stay, as do (a1, a9).', entries: [12] },
+          ],
+        },
+      ],
+    });
+    const part = readPart(
+      JSON.stringify({
+        sections: [
+          {
+            section: 'Technology',
+            themes: [{ theme: 'Chips sell out (a2, a3)', articles: 2, refs: ['a2'] }],
+          },
+        ],
+      }),
+      { names: ['Technology'], ids, themes: 4 },
+    );
+    expect(part?.sections[0]?.themes).toEqual([
+      { theme: 'Chips sell out', articles: 2, refs: ['a2', 'a3'] },
+    ]);
+  });
+
+  it('tells the model refs go only in refs', () => {
+    expect(OVERVIEW_SYSTEM).toContain('refs go only in refs, never in the text');
+  });
+});
+
+describe('length', () => {
+  it('asks for up to the length’s points of one story each, at most its length, with a roundup for the rest', async () => {
+    const { api, run } = setup();
+    api.messages.push(answered(overviewAnswer('Lead.'), { input: 10, output: 10 }));
+    await run(digestOf([article(1, tech)]), { userSettings: { length: 'detailed' } });
+    expect(preferencesOf(api.messageBodies[0])).toContain(
+      '<length>Up to 5 points a section, each about one story, the most widely covered first. Each point up to four sentences on its story, at most 80 words: shorter when the story has less to say. When a section has more stories than 5, its last point may instead be a roundup of the next most widely covered: "Also:" in the language named, then a few words on each story, separated by semicolons, citing an article for each; leave out what still does not fit.</length>',
+    );
+    // Lengths are maximums: none asks for a number of sentences a story may not have.
+    expect(Object.values(LENGTH_LIMITS).map((limits) => limits.sentences)).toEqual([
+      'one sentence',
+      'up to two sentences',
+      'up to four sentences',
+    ]);
+  });
+
+  it('keeps unrelated stories out of one point or theme, joining only the same story across parts', () => {
+    for (const system of [OVERVIEW_SYSTEM, MERGE_SYSTEM]) {
+      expect(system).toContain('Each point is about one story');
+      expect(system).toContain('Never add a second story to a point');
+      expect(system).toContain('a roundup, one for each of its stories');
+    }
+    expect(PART_SYSTEM).toContain('each about one story');
+    expect(PART_SYSTEM).toContain('Never add a second story to a theme');
+    expect(PART_SYSTEM).toContain('articles that report its story,');
+    expect(PART_SYSTEM).not.toContain('roundup');
+    expect(MERGE_SYSTEM).toContain('Themes about different stories stay separate points');
+  });
+
+  it('gives parts room for as many themes a section as the overview has points', async () => {
+    const { api, run } = setup();
+    const entries = [...many(tech, 1, 150), ...many(weather, 1001, 150)];
+    const themes = Array.from({ length: 7 }, (_, i) => ({
+      theme: `Theme ${String(i + 1)}`,
+      articles: 2,
+      refs: ['a1'],
+    }));
+    api.messages.push(
+      answered(partAnswer([{ section: 'Technology', themes }]), { input: 10, output: 10 }),
+      answered(partAnswer([]), { input: 10, output: 10 }),
+      answered(overviewAnswer('Chips.', chipsPoints), { input: 10, output: 10 }),
+    );
+    await run(digestOf(entries), { userSettings: { length: 'detailed' } });
+    const [part, , merge] = api.messageBodies;
+    expect(preferencesOf(part)).toContain(
+      '<themes>Up to 5 themes a section, each about one story; a section with more keeps the 5 most widely covered.</themes>',
+    );
+    expect(preferencesOf(part)).not.toContain('<length>');
+    expect(userTurn(merge).match(/<theme /g)).toHaveLength(5);
+    // The brief length's parts keep room for 4.
+    api.messages.push(
+      answered(partAnswer([{ section: 'Technology', themes }]), { input: 10, output: 10 }),
+      answered(partAnswer([]), { input: 10, output: 10 }),
+      answered(overviewAnswer('Chips.', chipsPoints), { input: 10, output: 10 }),
+    );
+    await run(digestOf(entries), { userSettings: { length: 'brief' } });
+    expect(userTurn(api.messageBodies[5]).match(/<theme /g)).toHaveLength(4);
   });
 });
