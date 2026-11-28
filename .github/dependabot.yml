@@ -2,9 +2,21 @@ version: 2
 updates:
   - package-ecosystem: npm
     directory: /
+    target-branch: dev
     schedule:
       interval: weekly
+    groups:
+      npm:
+        patterns: ['*']
+    ignore:
+      # Types match the oldest Node the plugin supports (engines, CI): Node 24.
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
   - package-ecosystem: github-actions
     directory: /
+    target-branch: dev
     schedule:
       interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
