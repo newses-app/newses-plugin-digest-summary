@@ -1,5 +1,6 @@
 /*
- * A stand-in for the model servers in tests: api.anthropic.com's Messages and Models APIs,
+ * A stand-in for the model servers in tests: api.anthropic.com's Messages and Models APIs, and
+ * Bedrock's Messages API under `/anthropic`,
  * Ollama's `/api/chat` and `/api/show`, and the OpenAI API's `/v1/chat/completions` and
  * `/v1/models`, answering with responses shaped as theirs (src/test/responses.ts) and keeping
  * each request it was sent.
@@ -7,6 +8,7 @@
 
 export interface SentRequest {
   method: string;
+  host: string;
   path: string;
   headers: Headers;
   body: Record<string, unknown> | null;
@@ -45,12 +47,14 @@ export class FakeApi {
     const text = request.method === 'GET' ? '' : await request.text();
     this.requests.push({
       method: request.method,
+      host: url.host,
       path: url.pathname,
       headers: request.headers,
       body: text ? (JSON.parse(text) as Record<string, unknown>) : null,
     });
     const route = `${request.method} ${url.pathname}`;
-    if (route === 'POST /v1/messages') return this.#message(this.messages, request.signal);
+    if (route === 'POST /v1/messages' || route === 'POST /anthropic/v1/messages')
+      return this.#message(this.messages, request.signal);
     if (route === 'POST /api/chat') return this.#message(this.chats, request.signal);
     if (route === 'POST /v1/chat/completions')
       return this.#message(this.completions, request.signal);

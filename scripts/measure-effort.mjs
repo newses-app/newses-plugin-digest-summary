@@ -1,11 +1,14 @@
-// Writes digest overviews at each effort with the Anthropic API, or once with a self-hosted
-// model, to choose the settings: the tokens each used, how long it took, how many articles it
-// read, and what it wrote: the lead, then each section's points with the titles of the articles
-// they cite. Every Anthropic run is billed to the key.
+// Writes digest overviews at each effort with Claude, through the Anthropic API or Amazon
+// Bedrock, or once with a self-hosted model, to choose the settings: the tokens each used, how
+// long it took, how many articles it read, and what it wrote: the lead, then each section's
+// points with the titles of the articles they cite. Every Claude run is billed to the key.
 //
 //   npm run build && ANTHROPIC_API_KEY=sk-ant-... node scripts/measure-effort.mjs [DIGEST.json ...]
 //     [--efforts low,medium,high] [--model claude-opus-5-5] [--copies N]
 //     [--length brief|standard|detailed] [--instructions TEXT]
+//
+//   AWS_BEARER_TOKEN_BEDROCK=... node scripts/measure-effort.mjs --provider bedrock
+//     [--region us-east-1] [--routing global|geography] [--efforts ...] [--model ...] [DIGEST.json ...]
 //
 //   node scripts/measure-effort.mjs --provider ollama --base-url http://localhost:11434
 //     --model qwen3:8b [--context 16384] [--parallel 1] [--thinking] [DIGEST.json ...]
@@ -31,6 +34,8 @@ const { values, positionals } = parseArgs({
   options: {
     provider: { type: 'string', default: 'anthropic' },
     'base-url': { type: 'string' },
+    region: { type: 'string', default: 'us-east-1' },
+    routing: { type: 'string', default: 'global' },
     efforts: { type: 'string', default: EFFORTS.join(',') },
     model: { type: 'string' },
     context: { type: 'string', default: '16384' },
@@ -41,9 +46,16 @@ const { values, positionals } = parseArgs({
     instructions: { type: 'string', default: '' },
   },
 });
-const local = values.provider !== 'anthropic';
-const apiKey = local ? process.env.OPENAI_API_KEY : process.env.ANTHROPIC_API_KEY;
-if (!local && !apiKey) throw new Error('Set ANTHROPIC_API_KEY to a key from the Claude Console');
+const bedrock = values.provider === 'bedrock';
+const local = values.provider !== 'anthropic' && !bedrock;
+const apiKey = local
+  ? process.env.OPENAI_API_KEY
+  : bedrock
+    ? process.env.AWS_BEARER_TOKEN_BEDROCK
+    : process.env.ANTHROPIC_API_KEY;
+if (bedrock && !apiKey) throw new Error('Set AWS_BEARER_TOKEN_BEDROCK to a Bedrock API key');
+if (!local && !bedrock && !apiKey)
+  throw new Error('Set ANTHROPIC_API_KEY to a key from the Claude Console');
 if (local && !values['base-url']) throw new Error('Set --base-url to the self-hosted server');
 const files = positionals.length
   ? positionals
@@ -60,7 +72,7 @@ function enlarged(input) {
   return { ...input, unlisted: [...input.unlisted, ...extra], more: input.more + extra.length };
 }
 
-/** The settings of each run: one per effort with Anthropic, one with a self-hosted model. */
+/** The settings of each run: one per effort with Claude, one with a self-hosted model. */
 const runs = local
   ? [
       instanceSettings.parse({
@@ -77,7 +89,14 @@ const runs = local
     ]
   : values.efforts.split(',').map((effort) =>
       instanceSettings.parse({
-        apiKey,
+        ...(bedrock
+          ? {
+              provider: 'bedrock',
+              bedrockApiKey: apiKey,
+              bedrockRegion: values.region,
+              bedrockRouting: values.routing,
+            }
+          : { apiKey }),
         model: values.model ?? MODELS[0],
         effort,
         monthlyTokens: 1_000_000_000,

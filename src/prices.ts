@@ -9,7 +9,8 @@ interface Price {
 
 /**
  * Anthropic's list prices for the models an admin can choose, standard tier, in US dollars per
- * million tokens (https://platform.claude.com/docs/en/about-claude/pricing, November 2026).
+ * million tokens (https://platform.claude.com/docs/en/about-claude/pricing, November 2026), which
+ * Bedrock charges too for global routing.
  * Haiku costs more for a request whose prompt is over `over.prompt` tokens. Discounts, other
  * tiers, and fallbacks to other models are not counted, so costs are estimates.
  */
@@ -26,6 +27,14 @@ const PRICES: Record<InstanceSettings['model'], Price & { over?: Price & { promp
 /** Writing the prompt cache (5 minutes) costs this many times input. */
 const CACHE_WRITE = 1.25;
 
+/**
+ * What the settings' route costs, as a multiple of Anthropic's list prices: Bedrock's global
+ * routing costs the same, and routing within a geography 10% more, for Claude 4.5 and later
+ * (https://aws.amazon.com/bedrock/pricing/, November 2026).
+ */
+export const premiumOf = (settings: Pick<InstanceSettings, 'provider' | 'bedrockRouting'>) =>
+  settings.provider === 'bedrock' && settings.bedrockRouting === 'geography' ? 1.1 : 1;
+
 /** One request's tokens, by how they are billed; estimated before a digest. */
 export interface RequestTokens {
   input: number;
@@ -34,9 +43,13 @@ export interface RequestTokens {
   output: number;
 }
 
-/** What requests cost with a model, in US dollars. */
-export function costOf(model: InstanceSettings['model'], requests: readonly RequestTokens[]) {
-  return requests.reduce((sum, request) => {
+/** What requests cost with a model, in US dollars, times a route's premium. */
+export function costOf(
+  model: InstanceSettings['model'],
+  requests: readonly RequestTokens[],
+  premium = 1,
+) {
+  const cost = requests.reduce((sum, request) => {
     const prompt = request.input + request.cacheWrite + request.cacheRead;
     const base = PRICES[model];
     const price = base.over && prompt > base.over.prompt ? base.over : base;
@@ -49,6 +62,7 @@ export function costOf(model: InstanceSettings['model'], requests: readonly Requ
         1_000_000
     );
   }, 0);
+  return cost * premium;
 }
 
 /** Every token of some requests. */

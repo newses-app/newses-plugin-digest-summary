@@ -2,6 +2,7 @@ import { definePlugin, DIGEST_LIMITS } from '@newses/plugin-api';
 import { compose, estimate } from './digest.js';
 import { providerFor } from './providers/index.js';
 import { API_HOST } from './providers/anthropic.js';
+import { BEDROCK_HOST_REGIONS, bedrockHost } from './providers/bedrock.js';
 import { instanceSettings, userSettings } from './settings.js';
 import { usedThisMonth } from './usage.js';
 
@@ -16,27 +17,28 @@ const OLLAMA_HOST = 'ollama';
 /**
  * Opens each user's email digest with an overview of what their unread articles are about, in
  * topic sections whose points link the articles they draw on, written by Claude through the
- * Anthropic API or by a self-hosted model (Ollama, or a server with the OpenAI chat completions
+ * Anthropic API or Amazon Bedrock, or by a self-hosted model (Ollama, or a server with the OpenAI chat completions
  * API) from the titles and excerpts of the unread articles the digest counts, of the feeds the
  * user chooses, with the sections, length, style, and instructions the user chooses.
  */
 export default definePlugin({
   id: 'digest-summary',
   // Keep in step with package.json; a test checks they match.
-  version: '0.3.0',
+  version: '0.3.1',
   apiVersion: '^0.1.3',
   scopes: ['user'],
-  hosts: [API_HOST, OLLAMA_HOST],
+  hosts: [API_HOST, ...BEDROCK_HOST_REGIONS.map(bedrockHost), OLLAMA_HOST],
   settings: { instance: instanceSettings, user: userSettings },
   messages: {
     en: {
       name: 'Digest summary',
       description:
-        'Opens your email digest with an overview of what your unread articles are about, written by an AI model: a lead on their common themes, then topic sections whose points link the articles they draw on. The title, feed name, and first lines of the unread articles of the feeds you choose go, with your sections and instructions, to the model the server’s admin chose: Claude through Anthropic (api.anthropic.com), with the server’s API key under Anthropic’s commercial terms, or a model the server’s operator runs, at the address the admin set. Articles from feeds with a login, and pages you published, are never sent, nor are links.',
+        'Opens your email digest with an overview of what your unread articles are about, written by an AI model: a lead on their common themes, then topic sections whose points link the articles they draw on. The title, feed name, and first lines of the unread articles of the feeds you choose go, with your sections and instructions, to the model the server’s admin chose: Claude through Anthropic (api.anthropic.com), with the server’s API key under Anthropic’s commercial terms; Claude through Amazon Bedrock (bedrock-runtime.REGION.amazonaws.com, in the region the admin set), with the server’s Bedrock API key under that AWS account’s terms; or a model the server’s operator runs, at the address the admin set. Articles from feeds with a login, and pages you published, are never sent, nor are links.',
       'settings.provider': 'Model from',
       'settings.provider.hint':
-        'Anthropic bills each request to the API key. A self-hosted model runs on a server you run, such as the Ollama of the plugin’s Docker example, and needs its host approved above.',
+        'Anthropic bills each request to the API key, and Amazon Bedrock to the AWS account of its API key. A self-hosted model runs on a server you run, such as the Ollama of the plugin’s Docker example. Each needs its host approved above.',
       'settings.provider.option.anthropic': 'Anthropic (Claude)',
+      'settings.provider.option.bedrock': 'Amazon Bedrock (Claude)',
       'settings.provider.option.ollama': 'Ollama, self-hosted',
       'settings.provider.option.openai':
         'Self-hosted server with the OpenAI API (llama.cpp, vLLM, LM Studio…)',
@@ -44,7 +46,7 @@ export default definePlugin({
       'settings.apiKey.hint':
         'From the Claude Console (platform.claude.com), under API keys: every request is billed to it. Sent only to Anthropic. Stored as a secret.',
       'settings.model': 'Claude model',
-      'settings.model.hint': 'Opus writes best, Haiku costs least.',
+      'settings.model.hint': 'Opus writes best, Haiku costs least. The same models on Bedrock.',
       'settings.model.option.claude-opus-5-5': 'Claude Opus 5.5',
       'settings.model.option.claude-sonnet-5-5': 'Claude Sonnet 5.5',
       'settings.model.option.claude-haiku-5-5': 'Claude Haiku 5.5',
@@ -54,6 +56,17 @@ export default definePlugin({
       'settings.effort.option.low': 'Low',
       'settings.effort.option.medium': 'Medium',
       'settings.effort.option.high': 'High',
+      'settings.bedrockApiKey': 'Bedrock API key',
+      'settings.bedrockApiKey.hint':
+        'A long-term Amazon Bedrock API key, from the Bedrock console (API keys) or the IAM user it belongs to, which needs bedrock:InvokeModel and bedrock:CallWithBearerToken: every request is billed to its AWS account. Give it an expiry and replace it before then. Sent only to Bedrock. Stored as a secret.',
+      'settings.bedrockRegion': 'Bedrock region',
+      'settings.bedrockRegion.hint':
+        'The AWS region requests are sent to, such as us-east-1 or eu-west-1. Approve its host above: bedrock-runtime.REGION.amazonaws.com.',
+      'settings.bedrockRouting': 'Bedrock routing',
+      'settings.bedrockRouting.hint':
+        'Where Bedrock may run each request. Within the region’s geography (the US, which includes Canada’s regions, the EU, Australia, or Japan) costs 10% more.',
+      'settings.bedrockRouting.option.global': 'Any region worldwide',
+      'settings.bedrockRouting.option.geography': 'Within the region’s geography',
       'settings.baseUrl': 'Self-hosted server’s URL',
       'settings.baseUrl.hint':
         'Ollama’s, such as http://ollama:11434; or the OpenAI API’s, ending in /v1, such as http://llama:8080/v1. Its host must be approved above, and, on a private network, listed in the server’s PLUGIN_TRUSTED_HOSTS.',

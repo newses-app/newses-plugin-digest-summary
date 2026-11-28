@@ -18,6 +18,7 @@ export default defineConfig(
     languageOptions: {
       globals: {
         AbortController: 'readonly',
+        AbortSignal: 'readonly',
         console: 'readonly',
         process: 'readonly',
         URL: 'readonly',

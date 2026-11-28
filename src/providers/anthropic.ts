@@ -16,18 +16,24 @@ export const PART_TOKENS = 100_000;
 const MAX_TOKENS = 16_000;
 
 /**
- * A client sending requests through the hook's `fetch`, with the key from the settings. The host,
- * key, and logging are set here, so nothing in the server's environment (`ANTHROPIC_*`) changes
- * where requests go or what credentials they carry.
+ * A client sending requests through the hook's `fetch` to `baseURL`, with `apiKey` as a bearer
+ * token, or in `x-api-key` when `header` says so. The host, key, and logging are set here, so
+ * nothing in the server's environment (`ANTHROPIC_*`) changes where requests go or what
+ * credentials they carry.
  */
 export function clientFor(
-  settings: Pick<InstanceSettings, 'apiKey'>,
+  options: { baseURL: string; apiKey: string | undefined; header?: 'bearer' | 'x-api-key' },
   fetch: typeof globalThis.fetch,
 ): Anthropic {
+  const apiKey = options.apiKey ?? '';
   return new Anthropic({
-    apiKey: settings.apiKey ?? '',
+    // Given in code, so the SDK reads no key, token, or profile of its own.
+    apiKey,
     authToken: null,
-    baseURL: `https://${API_HOST}`,
+    ...(options.header === 'x-api-key' && {
+      defaultHeaders: { authorization: null, 'x-api-key': apiKey },
+    }),
+    baseURL: options.baseURL,
     fetch,
     maxRetries: 1,
     timeout: 40_000,
@@ -63,17 +69,24 @@ export function failureText(error: unknown): string {
 }
 
 /**
- * Claude through the Anthropic API: the fixed prompt cached for every reader's digests, the
- * server's default fallback model when the model declines, structured outputs.
+ * Claude through a Messages API: the fixed prompt cached for every reader's digests, structured
+ * outputs, and, where the API has it, the server's default fallback model when the model declines.
  */
-export function anthropicProvider(
-  settings: Pick<InstanceSettings, 'apiKey' | 'model' | 'effort'>,
-  fetch: typeof globalThis.fetch,
-): Provider {
-  const client = clientFor(settings, fetch);
+export function messagesProvider(options: {
+  name: Provider['name'];
+  label: string;
+  client: Anthropic;
+  /** The model as the API names it: `claude-opus-5-5`, `global.anthropic.claude-opus-5-5`. */
+  model: string;
+  effort: InstanceSettings['effort'];
+  /** Whether the API falls back to another model when the model declines. */
+  fallback: boolean;
+  check: (signal: AbortSignal) => Promise<{ ok: boolean; message: string }>;
+}): Provider {
+  const { client } = options;
   return {
-    name: 'anthropic',
-    label: `${settings.model} at ${settings.effort} effort`,
+    name: options.name,
+    label: options.label,
     capacity: { kind: 'grow', partTokens: PART_TOKENS },
     parallel: 6,
     async ask(request: AskRequest): Promise<Asked> {
@@ -81,11 +94,10 @@ export function anthropicProvider(
       try {
         response = await client.beta.messages.create(
           {
-            model: settings.model,
+            model: options.model,
             max_tokens: MAX_TOKENS,
-            betas: [FALLBACK_BETA],
-            fallbacks: 'default',
-            output_config: { effort: settings.effort, format: request.format },
+            ...(options.fallback && { betas: [FALLBACK_BETA], fallbacks: 'default' as const }),
+            output_config: { effort: options.effort, format: request.format },
             // The fixed prompt first, cached for every reader's digests; then the reader's own.
             system: [
               { type: 'text', text: request.system[0], cache_control: { type: 'ephemeral' } },
@@ -108,6 +120,23 @@ export function anthropicProvider(
       if (response.stop_reason !== 'end_turn') return { ok: false, outcome: 'invalid', tokens };
       return { ok: true, text: finalText(response.content), tokens };
     },
+    check: options.check,
+  };
+}
+
+/** Claude through the Anthropic API, with the server's default fallback model. */
+export function anthropicProvider(
+  settings: Pick<InstanceSettings, 'apiKey' | 'model' | 'effort'>,
+  fetch: typeof globalThis.fetch,
+): Provider {
+  const client = clientFor({ baseURL: `https://${API_HOST}`, apiKey: settings.apiKey }, fetch);
+  return messagesProvider({
+    name: 'anthropic',
+    label: `${settings.model} at ${settings.effort} effort`,
+    client,
+    model: settings.model,
+    effort: settings.effort,
+    fallback: true,
     async check(signal) {
       try {
         await client.models.retrieve(settings.model, null, { signal });
@@ -116,5 +145,5 @@ export function anthropicProvider(
       }
       return { ok: true, message: `The API key works with ${settings.model}.` };
     },
-  };
+  });
 }
