@@ -19,6 +19,7 @@ import {
   PART_SYSTEM,
   partFormat,
   partPrompt,
+  partThemes,
   preferencesText,
   readPart,
   readSections,
@@ -52,7 +53,7 @@ export const OUTPUT_ESTIMATE = { brief: 3_000, standard: 5_000, detailed: 8_000 
  * by length; thinking adds `THINKING_TOKENS` to each. They are its `num_predict`/`max_tokens`,
  * and are kept free of its context.
  */
-const LOCAL_PART_OUTPUT = 2_000;
+const LOCAL_PART_OUTPUT = 3_000;
 export const LOCAL_OUTPUT = { brief: 2_000, standard: 4_000, detailed: 7_000 } as const;
 const THINKING_TOKENS = 4_000;
 /** Of a self-hosted model's context, the share planned for, as token counts are estimated. */
@@ -551,7 +552,9 @@ export async function compose(options: {
       partsBy,
     );
     if (!asked.ok) return asked.outcome;
-    return readPart(asked.text, { names, ids }) ?? 'invalid';
+    return (
+      readPart(asked.text, { names, ids, themes: partThemes(userSettings.length) }) ?? 'invalid'
+    );
   });
   // A part that failed or ran out of time leaves the overview to the parts that answered.
   const answered = parts.filter((_, index) => typeof found[index] !== 'string');

@@ -21,7 +21,7 @@ A [Newses](https://newses.app) server plugin that opens each user's email digest
 
 ## Install
 
-The server's operator installs it at an exact version, `@newses/plugin-digest-summary@0.3.0`. It needs a server with plugin API 0.1.2 or later, which links the articles sections cite. A self-hosted model on a private network, such as the Docker network, also needs a server that knows `PLUGIN_TRUSTED_HOSTS`.
+The server's operator installs it at an exact version, `@newses/plugin-digest-summary@0.3.0`. It needs a server with plugin API 0.1.3 or later, which links the articles sections cite and shows only the settings of the model's provider. A self-hosted model on a private network, such as the Docker network, also needs a server that knows `PLUGIN_TRUSTED_HOSTS`.
 
 - **Docker:** add it to `PLUGINS` in `.env` and start with the plugins override ([Self-hosting](https://newses.app/guide/self-hosting#plugins)).
 - **AWS:** add it to the stage's `plugins` in the deployment config, then `scripts/store-deploy-config.sh --apply --release STAGE` ([Plugins](https://newses.app/guide/plugins)).
@@ -89,6 +89,8 @@ The overview is written in the digest's language, so prefer multilingual models.
 - **Measure:** `scripts/measure-effort.mjs --provider ollama` writes overviews of sample digests with your model and settings and says how long each took (see [Costs](#costs)).
 
 ## Settings
+
+The form shows the settings of the provider chosen under "Model from"; the others keep their values.
 
 | Setting                               | Who   | What it does                                                                                                                                                                           |
 | ------------------------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

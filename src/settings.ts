@@ -1,4 +1,4 @@
-import { DIGEST_LIMITS, feeds, multiline, secret, url } from '@newses/plugin-api';
+import { DIGEST_LIMITS, feeds, multiline, secret, shownWhen, url } from '@newses/plugin-api';
 import { z } from 'zod';
 
 /**
@@ -44,6 +44,11 @@ export const DEFAULT_CONTEXT_TOKENS = 16_384;
 
 const tokens = z.number().int().min(0).max(1_000_000_000);
 
+/** Settings the form shows only for Claude, for a self-hosted model, or for Ollama. */
+const anthropicOnly = { provider: ['anthropic'] } as const;
+const selfHosted = { provider: ['ollama', 'openai'] } as const;
+const ollamaOnly = { provider: ['ollama'] } as const;
+
 /**
  * What an admin sets for the server: who writes the overview and how it is reached, the model,
  * the budgets, and what users may add. Anthropic needs the API key; a self-hosted server, its URL.
@@ -51,21 +56,19 @@ const tokens = z.number().int().min(0).max(1_000_000_000);
 export const instanceSettings = z
   .object({
     provider: z.enum(PROVIDERS).default('anthropic'),
-    apiKey: secret().optional(),
-    model: z.enum(MODELS).default('claude-opus-5-5'),
-    effort: z.enum(EFFORTS).default('low'),
-    baseUrl: url().optional(),
+    apiKey: shownWhen(anthropicOnly, secret().optional()),
+    model: shownWhen(anthropicOnly, z.enum(MODELS).default('claude-opus-5-5')),
+    effort: shownWhen(anthropicOnly, z.enum(EFFORTS).default('low')),
+    baseUrl: shownWhen(selfHosted, url().optional()),
     // Never the Anthropic key, which is sent only to Anthropic.
-    localApiKey: secret().optional(),
-    localModel: z.string().trim().min(1).max(200).default('qwen3:8b'),
-    contextTokens: z
-      .number()
-      .int()
-      .min(MIN_CONTEXT_TOKENS)
-      .max(1_000_000)
-      .default(DEFAULT_CONTEXT_TOKENS),
-    parallelRequests: z.number().int().min(1).max(6).default(1),
-    thinking: z.boolean().default(false),
+    localApiKey: shownWhen(selfHosted, secret().optional()),
+    localModel: shownWhen(selfHosted, z.string().trim().min(1).max(200).default('qwen3:8b')),
+    contextTokens: shownWhen(
+      selfHosted,
+      z.number().int().min(MIN_CONTEXT_TOKENS).max(1_000_000).default(DEFAULT_CONTEXT_TOKENS),
+    ),
+    parallelRequests: shownWhen(selfHosted, z.number().int().min(1).max(6).default(1)),
+    thinking: shownWhen(ollamaOnly, z.boolean().default(false)),
     monthlyTokens: tokens.default(10_000_000),
     userMonthlyTokens: tokens.default(1_000_000),
     allowInstructions: z.boolean().default(true),

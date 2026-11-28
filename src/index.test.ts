@@ -272,7 +272,7 @@ Write: an overview of this daily digest. The digest has 5 unread articles; these
 <section name="AI &amp; chips">Models, GPUs</section>
 <section name="Other"></section>
 </sections>
-<length>At most 2 points a section, each at most 30 words.</length>
+<length>Up to 2 points a section, one for each distinct story or theme: a section with 2 or more gets 2. Each point one sentence, at most 30 words.</length>
 <lead>No lead: leave it empty.</lead>
 <instructions>
 Skip &lt;celebrity&gt; news.
@@ -999,7 +999,7 @@ describe('self-hosted models', () => {
     const bodies = api.bodiesTo('/api/chat');
     expect(bodies).toHaveLength(7);
     expect(chatTurns(bodies[0])[0]?.content.startsWith(PART_SYSTEM)).toBe(true);
-    expect(bodies[0]?.options).toMatchObject({ num_predict: 2_000 });
+    expect(bodies[0]?.options).toMatchObject({ num_predict: 3_000 });
     expect(chatTurns(bodies[6])[0]?.content.startsWith(MERGE_SYSTEM)).toBe(true);
     expect(chatTurns(bodies[6])[1]?.content).toContain(
       `The digest has 450 unread articles; these are the ${String(read)} newest.`,
@@ -1009,7 +1009,7 @@ describe('self-hosted models', () => {
       const text = chatTurns(body)
         .map((turn) => turn.content)
         .join('');
-      expect(estimateTokens(text) + 2_000).toBeLessThan(16_384);
+      expect(estimateTokens(text) + 3_000).toBeLessThan(16_384);
     }
   });
 
@@ -1185,5 +1185,75 @@ describe('estimate with a self-hosted model', () => {
     );
     await context.storage.set('speed', { prompt: 50_000, output: 5_000 });
     expect(await estimateNow()).toMatch(/it would take up to about 1 minute\.$/);
+  });
+});
+
+describe('settings by provider', () => {
+  const shownWhenOf = (name: keyof typeof instanceSettings.shape) =>
+    (instanceSettings.shape[name].meta()?.newses as { shownWhen?: unknown } | undefined)?.shownWhen;
+
+  it("shows each provider's own settings only, and the budgets always", () => {
+    for (const name of ['apiKey', 'model', 'effort'] as const)
+      expect(shownWhenOf(name)).toEqual({ provider: ['anthropic'] });
+    for (const name of [
+      'baseUrl',
+      'localApiKey',
+      'localModel',
+      'contextTokens',
+      'parallelRequests',
+    ] as const)
+      expect(shownWhenOf(name)).toEqual({ provider: ['ollama', 'openai'] });
+    expect(shownWhenOf('thinking')).toEqual({ provider: ['ollama'] });
+    for (const name of [
+      'provider',
+      'monthlyTokens',
+      'userMonthlyTokens',
+      'allowInstructions',
+    ] as const)
+      expect(shownWhenOf(name)).toBeUndefined();
+    // Still secrets and a URL, with the marks shownWhen keeps.
+    expect(instanceSettings.shape.apiKey.unwrap().meta()?.newses).toEqual({ secret: true });
+    expect(instanceSettings.shape.baseUrl.unwrap().meta()?.newses).toEqual({ url: true });
+  });
+});
+
+describe('length', () => {
+  it('asks for up to the length’s points, filling a section that has the stories, at its length', async () => {
+    const { api, run } = setup();
+    api.messages.push(answered(overviewAnswer('Lead.'), { input: 10, output: 10 }));
+    await run(digestOf([article(1, tech)]), { userSettings: { length: 'detailed' } });
+    expect(preferencesOf(api.messageBodies[0])).toContain(
+      '<length>Up to 5 points a section, one for each distinct story or theme: a section with 5 or more gets 5. Each point two to four sentences, at most 80 words.</length>',
+    );
+  });
+
+  it('gives parts room for as many themes a section as the overview has points', async () => {
+    const { api, run } = setup();
+    const entries = [...many(tech, 1, 150), ...many(weather, 1001, 150)];
+    const themes = Array.from({ length: 7 }, (_, i) => ({
+      theme: `Theme ${String(i + 1)}`,
+      articles: 2,
+      refs: ['a1'],
+    }));
+    api.messages.push(
+      answered(partAnswer([{ section: 'Technology', themes }]), { input: 10, output: 10 }),
+      answered(partAnswer([]), { input: 10, output: 10 }),
+      answered(overviewAnswer('Chips.', chipsPoints), { input: 10, output: 10 }),
+    );
+    await run(digestOf(entries), { userSettings: { length: 'detailed' } });
+    const [part, , merge] = api.messageBodies;
+    expect(preferencesOf(part)).toContain(
+      '<themes>Up to 5 themes a section: a section with 5 or more distinct stories or themes gets 5.</themes>',
+    );
+    expect(preferencesOf(part)).not.toContain('<length>');
+    expect(userTurn(merge).match(/<theme /g)).toHaveLength(5);
+    // The brief length's parts keep room for 4.
+    api.messages.push(
+      answered(partAnswer([{ section: 'Technology', themes }]), { input: 10, output: 10 }),
+      answered(partAnswer([]), { input: 10, output: 10 }),
+      answered(overviewAnswer('Chips.', chipsPoints), { input: 10, output: 10 }),
+    );
+    await run(digestOf(entries), { userSettings: { length: 'brief' } });
+    expect(userTurn(api.messageBodies[5]).match(/<theme /g)).toHaveLength(4);
   });
 });

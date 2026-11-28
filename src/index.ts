@@ -24,7 +24,7 @@ export default definePlugin({
   id: 'digest-summary',
   // Keep in step with package.json; a test checks they match.
   version: '0.3.0',
-  apiVersion: '^0.1.2',
+  apiVersion: '^0.1.3',
   scopes: ['user'],
   hosts: [API_HOST, OLLAMA_HOST],
   settings: { instance: instanceSettings, user: userSettings },
@@ -44,13 +44,13 @@ export default definePlugin({
       'settings.apiKey.hint':
         'From the Claude Console (platform.claude.com), under API keys: every request is billed to it. Sent only to Anthropic. Stored as a secret.',
       'settings.model': 'Claude model',
-      'settings.model.hint': 'With Anthropic: Opus writes best, Haiku costs least.',
+      'settings.model.hint': 'Opus writes best, Haiku costs least.',
       'settings.model.option.claude-opus-5-5': 'Claude Opus 5.5',
       'settings.model.option.claude-sonnet-5-5': 'Claude Sonnet 5.5',
       'settings.model.option.claude-haiku-5-5': 'Claude Haiku 5.5',
       'settings.effort': 'Claude effort',
       'settings.effort.hint':
-        'With Anthropic: how much Claude thinks before it writes; more costs more tokens and takes longer, and a digest waits at most five minutes.',
+        'How much Claude thinks before it writes; more costs more tokens and takes longer, and a digest waits at most five minutes.',
       'settings.effort.option.low': 'Low',
       'settings.effort.option.medium': 'Medium',
       'settings.effort.option.high': 'High',
@@ -71,7 +71,7 @@ export default definePlugin({
         'Parts of a large digest read together. Keep to what the server runs at once (Ollama’s OLLAMA_NUM_PARALLEL), or they wait their turn.',
       'settings.thinking': 'Let the self-hosted model think first',
       'settings.thinking.hint':
-        'For Ollama models that think, such as Qwen 3: better overviews, much slower. Off by default.',
+        'For Ollama models that think, such as Qwen 3: their reasoning comes out of the answer’s room and time, so overviews take much longer and may come out shorter. Off by default, which writes faster.',
       'settings.monthlyTokens': 'Tokens a month, for the server',
       'settings.monthlyTokens.hint':
         'Once used, no more overviews are written until the month ends (UTC). Self-hosted models count too. Send test shows how many are used.',
