@@ -69,7 +69,7 @@ export function ollamaProvider(
             ],
             stream: false,
             format: request.format.schema,
-            think: settings.thinking,
+            think: settings.thinking && request.thinking,
             // An error, rather than a prompt cut short, when it does not fit.
             truncate: false,
             shift: false,

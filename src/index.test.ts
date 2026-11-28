@@ -11,10 +11,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { compose, estimateTokens, PART_TOKENS, partsOf, planOf } from './digest.js';
 import plugin from './index.js';
 import {
+  LENGTH_LIMITS,
   MERGE_SYSTEM,
   OVERVIEW_SYSTEM,
   PART_SYSTEM,
   partFormat,
+  readPart,
+  readSections,
   sectionsFormat,
 } from './prompts.js';
 import { costOf, dollars, tokensIn } from './prices.js';
@@ -272,7 +275,7 @@ Write: an overview of this daily digest. The digest has 5 unread articles; these
 <section name="AI &amp; chips">Models, GPUs</section>
 <section name="Other"></section>
 </sections>
-<length>Up to 2 points a section, one for each distinct story or theme: a section with 2 or more gets 2. Each point one sentence, at most 30 words.</length>
+<length>Up to 2 points a section, each about one story, the most widely covered first. Each point one sentence on its story, at most 30 words: shorter when the story has less to say. When a section has more stories than 2, its last point may instead be a roundup of the next most widely covered: "Also:" in the language named, then a few words on each story, separated by semicolons, citing an article for each; leave out what still does not fit.</length>
 <lead>No lead: leave it empty.</lead>
 <instructions>
 Skip &lt;celebrity&gt; news.
@@ -796,7 +799,7 @@ describe('estimate cost', () => {
       userSettings: { feedChoice: 'only', feeds: [9] },
     });
     expect(only.value.message).toContain('A test digest now: 1 article in 1 request');
-    expect(only.value.message).toContain('tokens, about $0.10.');
+    expect(only.value.message).toContain('tokens, about $0.11.');
     const none = await estimateOf(context, digest, {
       userSettings: { feedChoice: 'only', feeds: [77] },
     });
@@ -1091,6 +1094,32 @@ describe('self-hosted models', () => {
     expect(api.maxInFlight).toBe(2);
   });
 
+  it('thinks only to write the overview, reading parts without, when the admin lets it', async () => {
+    const { api, run } = setup();
+    const entries = [...many(tech, 1, 30), ...many(weather, 1001, 30)];
+    const settings = { ...OLLAMA, thinking: true };
+    const plan = planOf(
+      digestOf(entries),
+      instanceSettings.parse(settings),
+      userSettings.parse({}),
+      { kind: 'context', contextTokens: 16_384, thinking: true },
+    );
+    const parts = plan?.parts?.length ?? 0;
+    expect(parts).toBeGreaterThan(1);
+    expect(plan?.output).toEqual({ part: 3_000, overview: 8_000 });
+    for (let i = 0; i < parts; i++)
+      api.chats.push(ollamaAnswered(chipsPart, { input: 10, output: 10 }));
+    api.chats.push(
+      ollamaAnswered(overviewAnswer('Chips.', chipsPoints), { input: 10, output: 10 }),
+    );
+    await run(digestOf(entries), { settings });
+    const bodies = api.bodiesTo('/api/chat');
+    expect(bodies).toHaveLength(parts + 1);
+    for (const body of bodies.slice(0, parts))
+      expect(body).toMatchObject({ think: false, options: { num_predict: 3_000 } });
+    expect(bodies.at(-1)).toMatchObject({ think: true, options: { num_predict: 8_000 } });
+  });
+
   it('leaves out the parts there was no time to start, saying so', async () => {
     const { api, storage, userStorage } = setup();
     const entries = [...many(tech, 1, 30), ...many(weather, 1001, 30)];
@@ -1248,14 +1277,92 @@ describe('settings by provider', () => {
   });
 });
 
+describe('refs written into text', () => {
+  const ids = new Map([
+    ['a1', 11],
+    ['a2', 12],
+    ['a3', 13],
+  ]);
+
+  it('leaves them out of points, the lead, and themes, citing them instead', () => {
+    const overview = readSections(
+      JSON.stringify({
+        lead: 'Chips and storms (a1, a2).',
+        sections: [
+          {
+            section: 'Technology',
+            heading: 'Technology',
+            points: [
+              { text: 'Chips sell out (a1, a2, a3).', refs: ['a1'] },
+              { text: 'Storms close schools [a3]; more rain (refs: a2) is due.', refs: [] },
+              { text: 'Steak sauce (A1) and (a9) stay, as do (a1, a9).', refs: ['a2'] },
+            ],
+          },
+        ],
+      }),
+      { names: ['Technology'], length: 'standard', ids },
+    );
+    expect(overview).toEqual({
+      lead: 'Chips and storms.',
+      sections: [
+        {
+          heading: 'Technology',
+          points: [
+            { text: 'Chips sell out.', entries: [11, 12, 13] },
+            { text: 'Storms close schools; more rain is due.', entries: [13, 12] },
+            { text: 'Steak sauce (A1) and (a9) stay, as do (a1, a9).', entries: [12] },
+          ],
+        },
+      ],
+    });
+    const part = readPart(
+      JSON.stringify({
+        sections: [
+          {
+            section: 'Technology',
+            themes: [{ theme: 'Chips sell out (a2, a3)', articles: 2, refs: ['a2'] }],
+          },
+        ],
+      }),
+      { names: ['Technology'], ids, themes: 4 },
+    );
+    expect(part?.sections[0]?.themes).toEqual([
+      { theme: 'Chips sell out', articles: 2, refs: ['a2', 'a3'] },
+    ]);
+  });
+
+  it('tells the model refs go only in refs', () => {
+    expect(OVERVIEW_SYSTEM).toContain('refs go only in refs, never in the text');
+  });
+});
+
 describe('length', () => {
-  it('asks for up to the length’s points, filling a section that has the stories, at its length', async () => {
+  it('asks for up to the length’s points of one story each, at most its length, with a roundup for the rest', async () => {
     const { api, run } = setup();
     api.messages.push(answered(overviewAnswer('Lead.'), { input: 10, output: 10 }));
     await run(digestOf([article(1, tech)]), { userSettings: { length: 'detailed' } });
     expect(preferencesOf(api.messageBodies[0])).toContain(
-      '<length>Up to 5 points a section, one for each distinct story or theme: a section with 5 or more gets 5. Each point two to four sentences, at most 80 words.</length>',
+      '<length>Up to 5 points a section, each about one story, the most widely covered first. Each point up to four sentences on its story, at most 80 words: shorter when the story has less to say. When a section has more stories than 5, its last point may instead be a roundup of the next most widely covered: "Also:" in the language named, then a few words on each story, separated by semicolons, citing an article for each; leave out what still does not fit.</length>',
     );
+    // Lengths are maximums: none asks for a number of sentences a story may not have.
+    expect(Object.values(LENGTH_LIMITS).map((limits) => limits.sentences)).toEqual([
+      'one sentence',
+      'up to two sentences',
+      'up to four sentences',
+    ]);
+  });
+
+  it('keeps unrelated stories out of one point or theme, joining only the same story across parts', () => {
+    for (const system of [OVERVIEW_SYSTEM, MERGE_SYSTEM]) {
+      expect(system).toContain('Each point is about one story');
+      expect(system).toContain('Never add a second story to a point');
+      expect(system).toContain('a roundup, one for each of its stories');
+    }
+    expect(PART_SYSTEM).toContain('each about one story');
+    expect(PART_SYSTEM).toContain('Never add a second story to a theme');
+    expect(PART_SYSTEM).toContain('articles that report its story,');
+    expect(PART_SYSTEM).not.toContain('roundup');
+    expect(MERGE_SYSTEM).toContain('Themes about different stories stay separate points');
   });
 
   it('gives parts room for as many themes a section as the overview has points', async () => {
@@ -1274,7 +1381,7 @@ describe('length', () => {
     await run(digestOf(entries), { userSettings: { length: 'detailed' } });
     const [part, , merge] = api.messageBodies;
     expect(preferencesOf(part)).toContain(
-      '<themes>Up to 5 themes a section: a section with 5 or more distinct stories or themes gets 5.</themes>',
+      '<themes>Up to 5 themes a section, each about one story; a section with more keeps the 5 most widely covered.</themes>',
     );
     expect(preferencesOf(part)).not.toContain('<length>');
     expect(userTurn(merge).match(/<theme /g)).toHaveLength(5);

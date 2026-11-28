@@ -84,7 +84,7 @@ The overview is written in the digest's language, so prefer multilingual models.
 
 - **Context:** after the output and the prompt, a 16,384 context leaves about 9,000 tokens for articles in each request, some 90 articles at about 100 tokens each. A digest is read in up to 6 such parts, so about 550 articles, then one more request writes the overview from them. More context reads more articles, but takes more memory and longer.
 - **Time:** a digest waits 5 minutes for its plugins. The parts have about 3 of them, one after another unless "Requests at once" is higher; parts not read by then are left out, and the overview says so. "Estimate cost" shows how long a digest would take at the speed Ollama last answered at.
-- **Thinking:** for models that think, such as Qwen 3, it is off by default; on, overviews are better but much slower.
+- **Thinking:** for models that think, such as Qwen 3, it is off by default; on, the model thinks before writing the overview, which is slower. Parts of a large digest are read without thinking.
 - **Several users:** their digests share the one model, each waiting its turn while Ollama answers another; `OLLAMA_NUM_PARALLEL` (with "Requests at once") answers more at once, using more memory.
 - **Measure:** `scripts/measure-effort.mjs --provider ollama` writes overviews of sample digests with your model and settings and says how long each took (see [Costs](#costs)).
 

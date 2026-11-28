@@ -12,6 +12,8 @@ export interface AskRequest {
   format: OutputFormat;
   /** Output tokens the answer may take, thinking included. */
   maxTokens: number;
+  /** The model may think first, when the admin lets it: the overview's request; parts never do. */
+  thinking: boolean;
   /** Ends the request: the hook's signal and the request's own time together. */
   signal: AbortSignal;
   /** Milliseconds the request may take. */

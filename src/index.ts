@@ -71,7 +71,7 @@ export default definePlugin({
         'Parts of a large digest read together. Keep to what the server runs at once (Ollama’s OLLAMA_NUM_PARALLEL), or they wait their turn.',
       'settings.thinking': 'Let the self-hosted model think first',
       'settings.thinking.hint':
-        'For Ollama models that think, such as Qwen 3: their reasoning comes out of the answer’s room and time, so overviews take much longer and may come out shorter. Off by default, which writes faster.',
+        'For Ollama models that think, such as Qwen 3: the model thinks before writing the overview (parts of a large digest are read without), from the answer’s room and time, so overviews take longer. Off by default, which writes faster.',
       'settings.monthlyTokens': 'Tokens a month, for the server',
       'settings.monthlyTokens.hint':
         'Once used, no more overviews are written until the month ends (UTC). Self-hosted models count too. Send test shows how many are used.',

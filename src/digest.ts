@@ -50,7 +50,7 @@ const PART_OUTPUT_ESTIMATE = 3_000;
 export const OUTPUT_ESTIMATE = { brief: 3_000, standard: 5_000, detailed: 8_000 } as const;
 /**
  * Output tokens a self-hosted model may write, without thinking: a part's, and the overview's
- * by length; thinking adds `THINKING_TOKENS` to each. They are its `num_predict`/`max_tokens`,
+ * by length; thinking adds `THINKING_TOKENS` to the overview's, as parts never think. They are its `num_predict`/`max_tokens`,
  * and are kept free of its context.
  */
 const LOCAL_PART_OUTPUT = 3_000;
@@ -71,7 +71,7 @@ export function outputTokens(capacity: Capacity, length: UserSettings['length'])
   const thinking = capacity.thinking ? THINKING_TOKENS : 0;
   const half = Math.floor(capacity.contextTokens / 2);
   return {
-    part: Math.min(half, LOCAL_PART_OUTPUT + thinking),
+    part: Math.min(half, LOCAL_PART_OUTPUT),
     overview: Math.min(half, LOCAL_OUTPUT[length] + thinking),
   };
 }
@@ -517,6 +517,7 @@ export async function compose(options: {
     format: OutputFormat,
     maxTokens: number,
     by: number,
+    thinking: boolean,
   ): Promise<Asked> => {
     // Whole milliseconds: AbortSignal.timeout refuses fractions.
     const left = Math.max(1, Math.floor(by - Date.now()));
@@ -526,6 +527,7 @@ export async function compose(options: {
       prompt,
       format,
       maxTokens,
+      thinking,
       signal: AbortSignal.any([signal, ownTime]),
       timeoutMs: left,
     });
@@ -555,6 +557,7 @@ export async function compose(options: {
       sectionsFormat(names),
       output.overview,
       options.deadline,
+      true,
     );
     if (!asked.ok) return nothing(asked.outcome);
     const overview = read(asked.text);
@@ -573,6 +576,8 @@ export async function compose(options: {
       partFormat(names),
       output.part,
       partsBy,
+      // Sorting articles into themes needs no thinking; writing the overview may.
+      false,
     );
     if (!asked.ok) return asked.outcome;
     return (
@@ -595,6 +600,7 @@ export async function compose(options: {
     sectionsFormat(names),
     output.overview,
     options.deadline,
+    true,
   );
   if (!asked.ok) return nothing(asked.outcome);
   const overview = read(asked.text);
