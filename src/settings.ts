@@ -1,7 +1,13 @@
-import { DIGEST_LIMITS, feeds, multiline, secret } from '@newses/plugin-api';
+import { DIGEST_LIMITS, feeds, multiline, secret, url } from '@newses/plugin-api';
 import { z } from 'zod';
 
-/** The models an admin can choose: the current Opus, Sonnet, and Haiku. */
+/**
+ * Who writes the overview: Claude through the Anthropic API, a model on an Ollama server, or one
+ * on a server speaking the OpenAI chat completions API (llama.cpp, vLLM, LM Studio, LocalAI…).
+ */
+export const PROVIDERS = ['anthropic', 'ollama', 'openai'] as const;
+
+/** The Claude models an admin can choose: the current Opus, Sonnet, and Haiku. */
 export const MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'] as const;
 
 /** How much the model thinks before it writes. */
@@ -32,17 +38,52 @@ export const DEFAULT_SECTIONS = [
   { name: 'Other', about: 'Notable stories that fit no other section' },
 ] as const;
 
+/** The context a self-hosted model is given, in tokens, at least and by default. */
+export const MIN_CONTEXT_TOKENS = 8_192;
+export const DEFAULT_CONTEXT_TOKENS = 16_384;
+
 const tokens = z.number().int().min(0).max(1_000_000_000);
 
-/** What an admin sets for the server: the API key, the model, the budgets, and what users may add. */
-export const instanceSettings = z.object({
-  apiKey: secret(),
-  model: z.enum(MODELS).default('claude-opus-5-5'),
-  effort: z.enum(EFFORTS).default('low'),
-  monthlyTokens: tokens.default(10_000_000),
-  userMonthlyTokens: tokens.default(1_000_000),
-  allowInstructions: z.boolean().default(true),
-});
+/**
+ * What an admin sets for the server: who writes the overview and how it is reached, the model,
+ * the budgets, and what users may add. Anthropic needs the API key; a self-hosted server, its URL.
+ */
+export const instanceSettings = z
+  .object({
+    provider: z.enum(PROVIDERS).default('anthropic'),
+    apiKey: secret().optional(),
+    model: z.enum(MODELS).default('claude-opus-5-5'),
+    effort: z.enum(EFFORTS).default('low'),
+    baseUrl: url().optional(),
+    // Never the Anthropic key, which is sent only to Anthropic.
+    localApiKey: secret().optional(),
+    localModel: z.string().trim().min(1).max(200).default('qwen3:8b'),
+    contextTokens: z
+      .number()
+      .int()
+      .min(MIN_CONTEXT_TOKENS)
+      .max(1_000_000)
+      .default(DEFAULT_CONTEXT_TOKENS),
+    parallelRequests: z.number().int().min(1).max(6).default(1),
+    thinking: z.boolean().default(false),
+    monthlyTokens: tokens.default(10_000_000),
+    userMonthlyTokens: tokens.default(1_000_000),
+    allowInstructions: z.boolean().default(true),
+  })
+  .superRefine((settings, context) => {
+    if (settings.provider === 'anthropic' && !settings.apiKey)
+      context.addIssue({
+        code: 'custom',
+        path: ['apiKey'],
+        message: 'Anthropic needs an API key',
+      });
+    if (settings.provider !== 'anthropic' && !settings.baseUrl)
+      context.addIssue({
+        code: 'custom',
+        path: ['baseUrl'],
+        message: 'A self-hosted model needs its server’s URL',
+      });
+  });
 
 /** A section of the overview, by name, with what goes in it. */
 export const section = z.object({

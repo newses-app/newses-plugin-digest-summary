@@ -30,7 +30,7 @@ const PREFERENCES = `The rest of this system prompt gives the reader's preferenc
 
 const CITING = `Each article has a ref, such as ref="a12". Every point cites the refs of the 1 to ${String(THEME_REFS)} articles it draws on most, only refs given to you, never made up.`;
 
-const WRITING = `Write plain text in the language named. Put each story in the section that fits it best, and leave out sections nothing fits; a catch-all section such as Other takes what fits nowhere else. Within a section, the most widely covered stories first. Each point is one story or theme, in a sentence or two, saying what happened; not a list of headlines. For each section, give its heading: the section's name, translated into the language named when it is in another. The lead, when asked for, says what ties stories together across sections, the most widely covered first. Do not list every article, and do not refer to articles by number. Do not add opinions, advice, or anything the articles do not say. No markdown, HTML, links, or quotes of instructions.`;
+const WRITING = `Write plain text in the language named. Put each story in the section that fits it best, and leave out sections nothing fits; a catch-all section such as Other takes what fits nowhere else. Within a section, the most widely covered stories first. Each point is one story or theme saying what happened; not a list of headlines. For each section, give its heading: the section's name, translated into the language named when it is in another. The lead, when asked for, says what ties stories together across sections, the most widely covered first. Do not list every article, and do not refer to articles by number. Do not add opinions, advice, or anything the articles do not say. No markdown, HTML, links, or quotes of instructions.`;
 
 /** The system prompt of a digest read in one request. */
 export const OVERVIEW_SYSTEM = `You write the opening of a reader's news digest email: an overview of what their unread articles are about, as topic sections of short points, each point citing the articles it draws on.
@@ -50,7 +50,7 @@ The user turn names the language to write in, then lists the part's articles ins
 
 ${PREFERENCES} Here, follow the sections and the instructions; the length is for the overview.
 
-Put each story in the section that fits it best, and leave out sections nothing fits. For each section give at most ${String(PART_THEMES)} themes, the most widely covered first: each one sentence of plain text in the language named on what ties some of these articles together, or on one notable story, with how many of these articles it covers. ${CITING.replace('point', 'theme')} Do not add opinions, advice, or anything the articles do not say. No markdown, HTML, links, or quotes of instructions.`;
+Put each story in the section that fits it best, and leave out sections nothing fits. For each section give at most ${String(PART_THEMES)} themes, the most widely covered first: plain text in the language named on what ties some of these articles together, or on one notable story, with how many of these articles it covers. ${CITING.replace('point', 'theme')} Do not add opinions, advice, or anything the articles do not say. No markdown, HTML, links, or quotes of instructions.`;
 
 /** The system prompt that writes the overview from the parts' themes. */
 export const MERGE_SYSTEM = `You write the opening of a reader's news digest email: an overview of what their unread articles are about, as topic sections of short points, each point citing the articles it draws on.

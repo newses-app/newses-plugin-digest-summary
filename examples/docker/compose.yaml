@@ -1,0 +1,77 @@
+# A standalone Ollama for the digest summary plugin, beside a Newses that runs in Docker on the
+# same host: its own project, joined to Newses' network, where the plugin reaches it as
+# http://ollama:11434. Start Newses first, then here:
+#   cp .env.example .env    # the model, its context, Newses' network, and the GPU file
+#   docker compose up -d
+#   docker compose logs -f ollama-pull
+# and in Newses' .env set PLUGIN_TRUSTED_HOSTS=ollama, then recreate its containers
+# (docker compose up -d there). To run Ollama inside Newses' project instead, see
+# compose.ollama.yaml.
+# Ollama has no authentication: its port is published on this host's loopback only, for curl and
+# scripts/measure-effort.mjs.
+name: newses-ollama
+
+services:
+  # Gives the models' volume to the user Ollama runs as, then exits.
+  ollama-volume:
+    image: ollama/ollama:0.40.16@sha256:910d0d8107b538fb0894e63163eb195de0cc7aefcbc666dc62d3b18f71124592
+    restart: 'no'
+    user: root
+    entrypoint: ['chown', '-R', '10001:10001', '/home/ollama/.ollama']
+    volumes:
+      - ollama:/home/ollama/.ollama
+
+  ollama:
+    image: ollama/ollama:0.40.16@sha256:910d0d8107b538fb0894e63163eb195de0cc7aefcbc666dc62d3b18f71124592
+    restart: unless-stopped
+    # Not root: least privilege, and under WSL a root CUDA start reads every PCI device, one of
+    # which (WSL's virtio-fs) takes minutes to answer, so Ollama gives up on the GPU.
+    user: '10001:10001'
+    environment:
+      HOME: /home/ollama
+      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-16384}
+      # Requests answered at once; the plugin's "Requests at once" should match. Each takes its
+      # own context's memory.
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-1}
+      # Kept loaded between a digest's requests, and between users' digests.
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
+      # Less memory for the context, so more of it fits on a GPU.
+      OLLAMA_FLASH_ATTENTION: '1'
+      OLLAMA_KV_CACHE_TYPE: q8_0
+    ports:
+      - '127.0.0.1:${OLLAMA_PORT:-11434}:11434'
+    volumes:
+      - ollama:/home/ollama/.ollama
+    networks:
+      default:
+      newses:
+        aliases: [ollama]
+    healthcheck:
+      test: ['CMD', 'ollama', 'list']
+      interval: 60s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    depends_on:
+      ollama-volume:
+        condition: service_completed_successfully
+
+  # Pulls OLLAMA_MODEL once Ollama is up, then exits; a model already pulled is only checked.
+  ollama-pull:
+    image: ollama/ollama:0.40.16@sha256:910d0d8107b538fb0894e63163eb195de0cc7aefcbc666dc62d3b18f71124592
+    restart: 'no'
+    environment:
+      OLLAMA_HOST: ollama:11434
+    command: ['pull', '${OLLAMA_MODEL:-qwen3:8b}']
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+networks:
+  # Newses' own network, <project>_default: `docker network ls` lists it.
+  newses:
+    external: true
+    name: ${NEWSES_NETWORK:-newses_default}
+
+volumes:
+  ollama:

@@ -1,7 +1,7 @@
 {
   "name": "@newses/plugin-digest-summary",
-  "version": "0.2.0",
-  "description": "A Newses plugin that opens your email digest with an overview of the common themes of your unread articles, written by Claude",
+  "version": "0.3.0",
+  "description": "A Newses plugin that opens your email digest with an overview of the common themes of your unread articles, written by Claude or a self-hosted model (Ollama, llama.cpp, vLLM\u2026)",
   "license": "AGPL-3.0-or-later",
   "repository": {
     "type": "git",
@@ -12,7 +12,10 @@
     "newses-plugin",
     "digest",
     "claude",
-    "anthropic"
+    "anthropic",
+    "ollama",
+    "llm",
+    "self-hosted"
   ],
   "type": "module",
   "exports": {

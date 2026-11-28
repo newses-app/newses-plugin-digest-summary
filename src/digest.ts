@@ -1,4 +1,3 @@
-import Anthropic from '@anthropic-ai/sdk';
 import {
   DIGEST_LIMITS,
   type DigestComposeInput,
@@ -7,7 +6,8 @@ import {
   type PluginLogger,
   type PluginStore,
 } from '@newses/plugin-api';
-import { FALLBACK_BETA, finalText } from './claude.js';
+import { PART_TOKENS } from './providers/anthropic.js';
+import type { AskOutcome, Capacity, Provider, Timing } from './providers/index.js';
 import {
   type FeedArticles,
   MERGE_SYSTEM,
@@ -18,7 +18,6 @@ import {
   overviewPrompt,
   PART_SYSTEM,
   partFormat,
-  type PartThemes,
   partPrompt,
   preferencesText,
   readPart,
@@ -33,24 +32,48 @@ import {
   type InstanceSettings,
   type UserSettings,
 } from './settings.js';
-import { count, remaining, tokensOf } from './usage.js';
+import { estimateTokens } from './tokens.js';
+import { count, remaining } from './usage.js';
 
-/** Input tokens one request reads at most; a larger digest is read in parts. */
-export const PART_TOKENS = 100_000;
-/** Parts read at once, at most; a digest larger than this many parts has larger parts. */
+export { estimateTokens, PART_TOKENS };
+
+/** Parts a digest is read in, at most; a larger one has larger parts, or reads the newest. */
 export const MAX_PARTS = 6;
 /** Of the time left, the share the parts may take, leaving the rest to the merge. */
 const PARTS_SHARE = 0.6;
-/** A request's `max_tokens`, thinking included. */
-const MAX_TOKENS = 16_000;
 /**
- * Output tokens a request is expected to use, thinking included, for the budget check: a part's,
+ * Output tokens Claude is expected to use, thinking included, for the budget check: a part's,
  * and the overview's by length.
  */
 const PART_OUTPUT_ESTIMATE = 3_000;
 export const OUTPUT_ESTIMATE = { brief: 3_000, standard: 5_000, detailed: 8_000 } as const;
+/**
+ * Output tokens a self-hosted model may write, without thinking: a part's, and the overview's
+ * by length; thinking adds `THINKING_TOKENS` to each. They are its `num_predict`/`max_tokens`,
+ * and are kept free of its context.
+ */
+const LOCAL_PART_OUTPUT = 2_000;
+export const LOCAL_OUTPUT = { brief: 2_000, standard: 4_000, detailed: 7_000 } as const;
+const THINKING_TOKENS = 4_000;
+/** Of a self-hosted model's context, the share planned for, as token counts are estimated. */
+const CONTEXT_SHARE = 0.85;
 /** Input tokens the parts' themes are expected to take in the request that merges them. */
 const THEMES_ESTIMATE = 800;
+
+/**
+ * Output tokens the requests are given (and expected to use): a part's, and the overview's; a
+ * self-hosted model's at most half its context, leaving the rest to the prompt.
+ */
+export function outputTokens(capacity: Capacity, length: UserSettings['length']) {
+  if (capacity.kind === 'grow')
+    return { part: PART_OUTPUT_ESTIMATE, overview: OUTPUT_ESTIMATE[length] };
+  const thinking = capacity.thinking ? THINKING_TOKENS : 0;
+  const half = Math.floor(capacity.contextTokens / 2);
+  return {
+    part: Math.min(half, LOCAL_PART_OUTPUT + thinking),
+    overview: Math.min(half, LOCAL_OUTPUT[length] + thinking),
+  };
+}
 
 /**
  * The requests reading articles of `whole` tokens are expected to take: one, or parts and a
@@ -59,9 +82,9 @@ const THEMES_ESTIMATE = 800;
 export function plannedRequests(
   partTokens: readonly number[] | null,
   whole: number,
-  options: { preferences: number; length: UserSettings['length'] },
+  options: { preferences: number; output: { part: number; overview: number } },
 ): RequestTokens[] {
-  const request = (input: number, output = OUTPUT_ESTIMATE[options.length]) => ({
+  const request = (input: number, output = options.output.overview) => ({
     input: input + options.preferences,
     cacheWrite: 0,
     cacheRead: 0,
@@ -70,7 +93,7 @@ export function plannedRequests(
   if (!partTokens) return [request(whole)];
   return [
     ...partTokens.map((tokens) =>
-      request(estimateTokens(PART_SYSTEM) + tokens, PART_OUTPUT_ESTIMATE),
+      request(estimateTokens(PART_SYSTEM) + tokens, options.output.part),
     ),
     request(estimateTokens(MERGE_SYSTEM) + THEMES_ESTIMATE * partTokens.length),
   ];
@@ -127,9 +150,6 @@ export function byFeed(entries: readonly DigestEntry[]): {
   return { feeds: [...feeds.values()], ids };
 }
 
-/** Tokens a text is about, rounded up: some 3 characters each. */
-export const estimateTokens = (text: string) => Math.ceil(text.length / 3);
-
 const articleTokens = (article: FeedArticles['articles'][number]) =>
   estimateTokens(
     `<article ref="${article.ref}"><title>${article.title}</title><start>${article.excerpt ?? ''}</start>`,
@@ -168,10 +188,8 @@ export function partsOf(feeds: readonly FeedArticles[], limit: number): FeedArti
   return parts;
 }
 
-/** How one request ended: its text, or why it has none. */
-type Asked =
-  | { ok: true; text: string }
-  | { ok: false; outcome: 'refused' | 'invalid' | 'failed' | 'timed out' };
+/** How one request ended, as the digest reads it: its text, or why it has none. */
+type Asked = { ok: true; text: string } | { ok: false; outcome: AskOutcome };
 
 /**
  * The reader's preferences as the requests give them: the sections, and the second system block
@@ -197,30 +215,120 @@ export function preferencesOf(settings: InstanceSettings, userSettings: UserSett
 }
 
 /**
- * How a digest's overview would be read: the user's chosen entries of those listed and unlisted,
- * by feed with their refs, the reader's preferences, in one request or in parts, and the
- * requests' expected tokens; null with none chosen.
+ * Article tokens one request to a self-hosted model may carry: its context, less the output it
+ * may write, the longer system prompt, and the reader's preferences, of which `CONTEXT_SHARE`;
+ * at least one article's worth.
+ */
+export function contextLimit(
+  capacity: Extract<Capacity, { kind: 'context' }>,
+  output: { part: number; overview: number },
+  preferences: string,
+): number {
+  const prompt = Math.max(estimateTokens(OVERVIEW_SYSTEM), estimateTokens(PART_SYSTEM));
+  const room =
+    Math.floor((capacity.contextTokens - Math.max(output.part, output.overview)) * CONTEXT_SHARE) -
+    prompt -
+    estimateTokens(preferences) -
+    // The user turn's lines before the articles.
+    100;
+  return Math.max(room, 200);
+}
+
+/**
+ * Parts a self-hosted model may read a digest in: at most `MAX_PARTS`, and no more than the
+ * request merging their themes holds in its context; one when it holds none.
+ */
+export function contextParts(
+  capacity: Extract<Capacity, { kind: 'context' }>,
+  output: { part: number; overview: number },
+  preferences: string,
+): number {
+  const room =
+    Math.floor((capacity.contextTokens - output.overview) * CONTEXT_SHARE) -
+    estimateTokens(MERGE_SYSTEM) -
+    estimateTokens(preferences) -
+    100;
+  return Math.max(1, Math.min(MAX_PARTS, Math.floor(room / THEMES_ESTIMATE)));
+}
+
+/** The newest entries whose articles take at most `limit` tokens, in their order; one at least. */
+function newestWithin(entries: readonly DigestEntry[], limit: number): DigestEntry[] {
+  let size = 0;
+  const kept: DigestEntry[] = [];
+  for (const entry of entries) {
+    size += articleTokens({ ref: `a${String(kept.length + 1)}`, ...entry });
+    if (kept.length > 0 && size > limit) break;
+    kept.push(entry);
+  }
+  return kept;
+}
+
+/**
+ * How a digest's overview would be read: the user's chosen entries of those listed and unlisted
+ * (a self-hosted model's, the newest its parts hold), by feed with their refs, the reader's
+ * preferences, in one request or in parts, the requests' output tokens and expected tokens;
+ * null with none chosen. `total` is every unread article the digest counts.
  */
 export function planOf(
   input: DigestComposeInput,
   settings: InstanceSettings,
   userSettings: UserSettings,
+  capacity: Capacity = { kind: 'grow', partTokens: PART_TOKENS },
 ) {
-  const entries = chosen([...input.entries, ...input.unlisted], userSettings);
-  if (entries.length === 0) return null;
-  const { feeds, ids } = byFeed(entries);
+  const chosenEntries = chosen([...input.entries, ...input.unlisted], userSettings);
+  if (chosenEntries.length === 0) return null;
   const preferences = preferencesOf(settings, userSettings);
-  const total = entries.length + Math.max(0, input.more - input.unlisted.length);
+  const total = chosenEntries.length + Math.max(0, input.more - input.unlisted.length);
+  const output = outputTokens(capacity, userSettings.length);
+  let entries = chosenEntries;
+  let parts: FeedArticles[][] | null;
+  let byRef: ReturnType<typeof byFeed>;
+  let maxParts = MAX_PARTS;
+  if (capacity.kind === 'grow') {
+    byRef = byFeed(entries);
+    const whole = estimateTokens(OVERVIEW_SYSTEM) + articlesTokens(byRef.feeds);
+    parts =
+      whole <= capacity.partTokens
+        ? null
+        : partsOf(byRef.feeds, Math.max(capacity.partTokens, Math.ceil(whole / MAX_PARTS)));
+  } else {
+    const limit = contextLimit(capacity, output, preferences.overview);
+    maxParts = contextParts(capacity, output, preferences.overview);
+    // Feeds packed into parts leave some room unused, so a little more than the parts hold is
+    // taken, and what does not fit in `maxParts` is left out.
+    entries = newestWithin(chosenEntries, Math.floor(limit * maxParts * 0.95));
+    byRef = byFeed(entries);
+    parts = articlesTokens(byRef.feeds) <= limit ? null : partsOf(byRef.feeds, limit);
+    // One part is one request: what it holds is all that is read.
+    if (maxParts === 1) parts = null;
+    if (parts && parts.length > maxParts) {
+      parts = parts.slice(0, maxParts);
+      const read = new Set(parts.flat().flatMap((feed) => feed.articles.map((a) => a.ref)));
+      entries = entries.filter((_, index) => read.has(`a${String(index + 1)}`));
+      byRef = {
+        feeds: byRef.feeds,
+        ids: new Map([...byRef.ids].filter(([ref]) => read.has(ref))),
+      };
+    }
+  }
+  const { feeds, ids } = byRef;
   const whole = estimateTokens(OVERVIEW_SYSTEM) + articlesTokens(feeds);
-  const parts =
-    whole <= PART_TOKENS
-      ? null
-      : partsOf(feeds, Math.max(PART_TOKENS, Math.ceil(whole / MAX_PARTS)));
   const planned = plannedRequests(parts?.map(articlesTokens) ?? null, whole, {
     preferences: estimateTokens(preferences.overview),
-    length: userSettings.length,
+    output,
   });
-  return { entries, feeds, ids, preferences, total, parts, planned };
+  return {
+    entries,
+    chosen: chosenEntries.length,
+    feeds,
+    ids,
+    preferences,
+    total,
+    parts,
+    maxParts,
+    planned,
+    output,
+  };
 }
 
 /** The overview as the digest takes it: the lead as its overview, then its sections. */
@@ -238,11 +346,52 @@ export function additionsOf(
   };
 }
 
+/** Where the speed a self-hosted model last read and wrote at is kept, in the instance's store. */
+const SPEED_KEY = 'speed';
+
+/** Tokens a second a self-hosted model read prompts and wrote answers at, last measured. */
+interface Speed {
+  prompt: number;
+  output: number;
+}
+
+async function speedOf(storage: PluginStore): Promise<Speed | null> {
+  const value = (await storage.get(SPEED_KEY)) as Partial<Speed> | null;
+  return typeof value?.prompt === 'number' && typeof value.output === 'number'
+    ? { prompt: value.prompt, output: value.output }
+    : null;
+}
+
+/** Keeps the speed of an answer that read and wrote enough to measure it. */
+async function keepSpeed(storage: PluginStore, timing: Timing): Promise<void> {
+  if (timing.promptMs <= 0 || timing.outputMs <= 0 || timing.outputTokens < 50) return;
+  await storage.set(SPEED_KEY, {
+    prompt: (timing.promptTokens * 1000) / timing.promptMs,
+    output: (timing.outputTokens * 1000) / timing.outputMs,
+  } satisfies Speed);
+}
+
+/**
+ * Seconds the planned requests would take at a speed, at most: the parts `parallel` at a time,
+ * then the overview, each writing all the output it may.
+ */
+function secondsAt(speed: Speed, planned: readonly RequestTokens[], parallel: number): number {
+  const seconds = planned.map((r) => r.input / speed.prompt + r.output / speed.output);
+  if (seconds.length === 1) return seconds[0] ?? 0;
+  const parts = seconds.slice(0, -1);
+  return (
+    parts.reduce((sum, s) => sum + s, 0) / Math.min(parallel, parts.length) + (seconds.at(-1) ?? 0)
+  );
+}
+
 /**
  * What the overview of a digest is expected to cost, making no request, as plain text: how it
- * would be read, its tokens, and US dollars at list prices, or why it would add nothing.
+ * would be read, its tokens, and US dollars at list prices, or why it would add nothing. A
+ * self-hosted model's has no price, but how many articles its context holds, and how long it
+ * would take at the speed it last answered at.
  */
 export async function estimate(options: {
+  provider: Pick<Provider, 'label' | 'capacity' | 'parallel'>;
   settings: InstanceSettings;
   userSettings: UserSettings;
   input: DigestComposeInput;
@@ -250,8 +399,8 @@ export async function estimate(options: {
   userStorage: PluginStore | null;
   now: () => Date;
 }): Promise<string> {
-  const { settings } = options;
-  const plan = planOf(options.input, settings, options.userSettings);
+  const { settings, provider } = options;
+  const plan = planOf(options.input, settings, options.userSettings, provider.capacity);
   if (!plan)
     return "None of the test digest's articles are from feeds it reads, so it would add nothing.";
   const tokens = tokensIn(plan.planned);
@@ -266,7 +415,26 @@ export async function estimate(options: {
   const requests = `${String(plan.planned.length)} ${plan.planned.length === 1 ? 'request' : 'requests'}`;
   if (left < tokens)
     return `A test digest now: ${articles}, about ${formatted(tokens)} tokens, more than the ${formatted(left)} left of this month's budget, so it would add nothing.`;
-  return `A test digest now: ${articles} in ${requests} to ${settings.model} at ${settings.effort} effort, about ${formatted(tokens)} tokens, ${dollars(costOf(settings.model, plan.planned))}. The output is estimated.`;
+  const { capacity } = provider;
+  if (capacity.kind === 'grow')
+    return `A test digest now: ${articles} in ${requests} to ${provider.label}, about ${formatted(tokens)} tokens, ${dollars(costOf(settings.model, plan.planned))}. The output is estimated.`;
+  const held =
+    count < plan.chosen
+      ? `: the newest ${formatted(count)} of ${formatted(plan.chosen)}, as many as ${formatted(capacity.contextTokens)} tokens of context hold in ${String(plan.maxParts)} ${plan.maxParts === 1 ? 'request' : 'parts'}`
+      : '';
+  const speed = await speedOf(options.storage);
+  const minutes = speed
+    ? Math.max(1, Math.round(secondsAt(speed, plan.planned, provider.parallel) / 60))
+    : null;
+  const time =
+    minutes === null
+      ? ''
+      : ` At the speed it last answered at, it would take up to about ${String(minutes)} ${minutes === 1 ? 'minute' : 'minutes'}${
+          minutes * 60 > DIGEST_LIMITS.timeoutSeconds
+            ? `, longer than the ${String(DIGEST_LIMITS.timeoutSeconds / 60)} minutes a digest waits, so parts would be left out`
+            : ''
+        }.`;
+  return `A test digest now: ${articles} in ${requests} to ${provider.label}, about ${formatted(tokens)} tokens${held}. It runs on your own server, at no charge per token.${time}`;
 }
 
 /** What a digest's overview ended as, and what it adds to the digest. */
@@ -285,7 +453,7 @@ const nothing = (outcome: DigestOutcome): Composed => ({ overview: null, section
  * unreadable, out of time), the digest goes out without it.
  */
 export async function compose(options: {
-  client: Anthropic;
+  provider: Provider;
   settings: InstanceSettings;
   userSettings: UserSettings;
   input: DigestComposeInput;
@@ -297,10 +465,10 @@ export async function compose(options: {
   deadline: number;
   now: () => Date;
 }): Promise<Composed> {
-  const { client, settings, userSettings, input, storage, userStorage, logger, signal } = options;
-  const plan = planOf(input, settings, userSettings);
+  const { provider, settings, userSettings, input, storage, userStorage, logger, signal } = options;
+  const plan = planOf(input, settings, userSettings, provider.capacity);
   if (!plan) return nothing('none');
-  const { entries, feeds, ids, preferences, total, parts, planned } = plan;
+  const { entries, feeds, ids, preferences, total, parts, planned, output } = plan;
   const { names } = preferences;
   const budgets = { instance: settings.monthlyTokens, user: settings.userMonthlyTokens };
   if (
@@ -323,47 +491,34 @@ export async function compose(options: {
     system: readonly [string, string],
     prompt: string,
     format: OutputFormat,
+    maxTokens: number,
     by: number,
   ): Promise<Asked> => {
-    let response: Anthropic.Beta.BetaMessage;
     // Whole milliseconds: AbortSignal.timeout refuses fractions.
     const left = Math.max(1, Math.floor(by - Date.now()));
     const ownTime = AbortSignal.timeout(left);
-    try {
-      response = await client.beta.messages.create(
-        {
-          model: settings.model,
-          max_tokens: MAX_TOKENS,
-          betas: [FALLBACK_BETA],
-          fallbacks: 'default',
-          output_config: { effort: settings.effort, format },
-          // The fixed prompt first, cached for every reader's digests; then the reader's own.
-          system: [
-            { type: 'text', text: system[0], cache_control: { type: 'ephemeral' } },
-            { type: 'text', text: system[1] },
-          ],
-          messages: [{ role: 'user', content: prompt }],
-        },
-        {
-          signal: AbortSignal.any([signal, ownTime]),
-          timeout: left,
-          maxRetries: 0,
-        },
-      );
-    } catch (error) {
-      // Out of its own time, rather than the digest's (which ends the digest too).
-      const timedOut =
-        !signal.aborted &&
-        (ownTime.aborted || error instanceof Anthropic.APIConnectionTimeoutError);
-      logger.warn(timedOut ? 'digest request ran out of time' : 'digest request failed', {
-        error: String(error),
-      });
-      return { ok: false, outcome: timedOut ? 'timed out' : 'failed' };
+    const asked = await provider.ask({
+      system,
+      prompt,
+      format,
+      maxTokens,
+      signal: AbortSignal.any([signal, ownTime]),
+      timeoutMs: left,
+    });
+    if (asked.tokens > 0) await counted(asked.tokens);
+    if (asked.ok) {
+      if (asked.timing) await keepSpeed(storage, asked.timing);
+      return { ok: true, text: asked.text };
     }
-    await counted(tokensOf(response.usage));
-    if (response.stop_reason === 'refusal') return { ok: false, outcome: 'refused' };
-    if (response.stop_reason !== 'end_turn') return { ok: false, outcome: 'invalid' };
-    return { ok: true, text: finalText(response.content) };
+    if (asked.outcome !== 'failed' && asked.outcome !== 'timed out')
+      return { ok: false, outcome: asked.outcome };
+    // Out of its own time, rather than the digest's (which ends the digest too).
+    const timedOut = !signal.aborted && (ownTime.aborted || asked.outcome === 'timed out');
+    logger.warn(timedOut ? 'digest request ran out of time' : 'digest request failed', {
+      provider: provider.name,
+      error: String(asked.error),
+    });
+    return { ok: false, outcome: timedOut ? 'timed out' : 'failed' };
   };
 
   const language = input.language;
@@ -374,6 +529,7 @@ export async function compose(options: {
       [OVERVIEW_SYSTEM, preferences.overview],
       overviewPrompt({ language, frequency, total, feeds }),
       sectionsFormat(names),
+      output.overview,
       options.deadline,
     );
     if (!asked.ok) return nothing(asked.outcome);
@@ -384,18 +540,19 @@ export async function compose(options: {
   }
 
   const partsBy = Date.now() + Math.floor((options.deadline - Date.now()) * PARTS_SHARE);
-  const found = await Promise.all(
-    parts.map(async (part): Promise<PartThemes | DigestOutcome> => {
-      const asked = await ask(
-        [PART_SYSTEM, preferences.parts],
-        partPrompt({ language, feeds: part }),
-        partFormat(names),
-        partsBy,
-      );
-      if (!asked.ok) return asked.outcome;
-      return readPart(asked.text, { names, ids }) ?? 'invalid';
-    }),
-  );
+  // A part not started by then runs out of time without a request.
+  const found = await pooled(parts, provider.parallel, async (part) => {
+    if (Date.now() >= partsBy) return 'timed out';
+    const asked = await ask(
+      [PART_SYSTEM, preferences.parts],
+      partPrompt({ language, feeds: part }),
+      partFormat(names),
+      output.part,
+      partsBy,
+    );
+    if (!asked.ok) return asked.outcome;
+    return readPart(asked.text, { names, ids }) ?? 'invalid';
+  });
   // A part that failed or ran out of time leaves the overview to the parts that answered.
   const answered = parts.filter((_, index) => typeof found[index] !== 'string');
   if (answered.length === 0) return nothing(found[0] as DigestOutcome);
@@ -410,6 +567,7 @@ export async function compose(options: {
       parts: found.filter((part) => typeof part !== 'string'),
     }),
     sectionsFormat(names),
+    output.overview,
     options.deadline,
   );
   if (!asked.ok) return nothing(asked.outcome);
@@ -430,6 +588,24 @@ export async function compose(options: {
     sections: additions.sections,
     outcome: 'partial',
   };
+}
+
+/** Each item run, at most `size` at once, the results in the items' order. */
+async function pooled<T, R>(
+  items: readonly T[],
+  size: number,
+  run: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await run(items[index] as T);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(size, items.length)) }, worker));
+  return results;
 }
 
 /** What an overview written from only some parts says of the rest. */

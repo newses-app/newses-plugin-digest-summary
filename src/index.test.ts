@@ -8,7 +8,6 @@ import {
   runTest,
 } from '@newses/plugin-api/testing';
 import { describe, expect, it, vi } from 'vitest';
-import { clientFor } from './claude.js';
 import { compose, estimateTokens, PART_TOKENS, partsOf, planOf } from './digest.js';
 import plugin from './index.js';
 import {
@@ -19,9 +18,17 @@ import {
   sectionsFormat,
 } from './prompts.js';
 import { costOf, dollars, tokensIn } from './prices.js';
+import { providerFor } from './providers/index.js';
 import { DEFAULT_SECTIONS, instanceSettings, userSettings } from './settings.js';
 import { FakeApi } from './test/fake-api.js';
-import { answered, cutOff, fellBack, refused } from './test/responses.js';
+import {
+  answered,
+  completed,
+  cutOff,
+  fellBack,
+  ollamaAnswered,
+  refused,
+} from './test/responses.js';
 import { monthOf } from './usage.js';
 
 const SETTINGS = { apiKey: 'sk-ant-api03-test' };
@@ -108,21 +115,41 @@ describe('digest summary plugin', () => {
       version: string;
     };
     expect(plugin.version).toBe(pkg.version);
-    expect(plugin.hosts).toEqual(['api.anthropic.com']);
+    expect(plugin.hosts).toEqual(['api.anthropic.com', 'ollama']);
     expect(Object.keys(plugin.hooks)).toEqual(['digest.compose', 'test']);
     expect(Object.keys(plugin.actions ?? {})).toEqual(['estimate']);
   });
 
-  it('defaults to Opus 5.5 at low effort and budgets, and each user to all their feeds in the default sections', () => {
+  it('defaults to Anthropic with Opus 5.5 at low effort and budgets, and each user to all their feeds in the default sections', () => {
     expect(instanceSettings.parse(SETTINGS)).toEqual({
       ...SETTINGS,
+      provider: 'anthropic',
       model: 'claude-opus-5-5',
       effort: 'low',
+      localModel: 'qwen3:8b',
+      contextTokens: 16_384,
+      parallelRequests: 1,
+      thinking: false,
       monthlyTokens: 10_000_000,
       userMonthlyTokens: 1_000_000,
       allowInstructions: true,
     });
-    expect(instanceSettings.safeParse({}).success).toBe(false);
+    // No URL by default: an admin could not save one on a host they have not approved.
+    expect(instanceSettings.parse(SETTINGS)).not.toHaveProperty('baseUrl');
+    expect(instanceSettings.safeParse({}).error?.issues).toEqual([
+      expect.objectContaining({ path: ['apiKey'] }),
+    ]);
+    expect(instanceSettings.safeParse({ provider: 'ollama' }).error?.issues).toEqual([
+      expect.objectContaining({ path: ['baseUrl'] }),
+    ]);
+    expect(
+      instanceSettings.safeParse({ provider: 'openai', baseUrl: 'http://llama:8080/v1' }).success,
+    ).toBe(true);
+    expect(
+      instanceSettings
+        .safeParse({ provider: 'ollama', baseUrl: 'x', contextTokens: 4096 })
+        .error?.issues.map((issue) => issue.path[0]),
+    ).toEqual(['baseUrl', 'contextTokens']);
     expect(userSettings.parse({})).toEqual({
       feedChoice: 'all',
       feeds: [],
@@ -383,7 +410,7 @@ Skip &lt;celebrity&gt; news.
     api.messages.push('hang');
     const started = Date.now();
     const result = await compose({
-      client: clientFor(SETTINGS, api.fetch),
+      provider: providerFor(instanceSettings.parse(SETTINGS), api.fetch),
       settings: instanceSettings.parse(SETTINGS),
       userSettings: userSettings.parse({}),
       input: digestOf([article(1, tech)]),
@@ -622,7 +649,7 @@ Write: an overview of this daily digest. The digest has 300 unread articles; the
       answered(overviewAnswer('Chips.', chipsPoints), TOKENS),
     );
     const result = await compose({
-      client: clientFor(SETTINGS, api.fetch),
+      provider: providerFor(instanceSettings.parse(SETTINGS), api.fetch),
       settings: instanceSettings.parse(SETTINGS),
       userSettings: userSettings.parse({}),
       input: digestOf(entries),
@@ -767,5 +794,396 @@ describe('prices', () => {
     expect(costOf('claude-haiku-5-5', [part, part])).toBeCloseTo(0.02);
     expect(costOf('claude-haiku-5-5', [{ ...part, input: 100_001 }])).toBeCloseTo(0.05);
     expect([dollars(0.953), dollars(0.004)]).toEqual(['about $0.95', 'less than $0.01']);
+  });
+});
+
+const OLLAMA = { provider: 'ollama', baseUrl: 'http://ollama:11434' };
+const OPENAI = { provider: 'openai', baseUrl: 'http://llm.lan:8080/v1/' };
+const quiet = {
+  debug: () => undefined,
+  info: () => undefined,
+  warn: () => undefined,
+  error: () => undefined,
+};
+
+/** The system message and user turn of a chat request, as both self-hosted APIs take them. */
+const chatTurns = (body: Record<string, unknown> | null | undefined) =>
+  (body?.messages as { role: string; content: string }[] | undefined) ?? [];
+
+describe('self-hosted models', () => {
+  it('writes the overview with Ollama, giving the context, the format, and the output it may take', async () => {
+    const { api, storage, userStorage, run } = setup();
+    api.chats.push(
+      ollamaAnswered(
+        overviewAnswer('A busy day.', [
+          { section: 'Technology', points: [{ text: 'Chips are faster.', refs: ['a1'] }] },
+        ]),
+        { input: 900, output: 200 },
+      ),
+    );
+    const { value, context } = await run(digestOf([article(1, tech)]), {
+      settings: OLLAMA,
+      userSettings: { instructions: 'Explain jargon.' },
+    });
+    expect(value).toEqual({
+      overview: 'A busy day.',
+      sections: [
+        {
+          heading: 'Technology',
+          list: false,
+          items: [{ text: 'Chips are faster.', entries: [1] }],
+        },
+      ],
+    });
+    expect(outcomeOf(context.logs)).toBe('written');
+    expect(api.requests.map((r) => r.path)).toEqual(['/api/chat']);
+    const [body] = api.bodiesTo('/api/chat');
+    expect(body).toMatchObject({
+      model: 'qwen3:8b',
+      stream: false,
+      think: false,
+      truncate: false,
+      format: sectionsFormat(NAMES).schema,
+      options: { num_ctx: 16_384, num_predict: 4_000 },
+    });
+    const [system, user] = chatTurns(body);
+    expect(system?.role).toBe('system');
+    expect(system?.content.startsWith(OVERVIEW_SYSTEM)).toBe(true);
+    expect(system?.content).toContain('<instructions>\nExplain jargon.\n</instructions>');
+    expect(user?.content).toContain('<title>Story 1</title>');
+    expect(JSON.stringify(body)).not.toContain('cache_control');
+    // The Anthropic key the admin set before is never sent elsewhere.
+    expect(api.requests[0]?.headers.has('authorization')).toBe(false);
+    // Its tokens count against the budgets; its speed is kept for estimates.
+    expect(await storage.get(MONTH)).toBe(1_100);
+    expect(await userStorage.get(MONTH)).toBe(1_100);
+    expect(await storage.get('speed')).toEqual({ prompt: 1_000, output: 50 });
+  });
+
+  it('sends a key to an Ollama behind a proxy only when one is set', async () => {
+    const api = new FakeApi();
+    api.chats.push(ollamaAnswered(overviewAnswer('Lead.'), { input: 10, output: 10 }));
+    const settings = { ...OLLAMA, baseUrl: 'https://llm.example', localApiKey: 'proxy-token' };
+    await runHook(plugin, 'digest.compose', digestOf([article(1, tech)]), {
+      settings,
+      hosts: ['llm.example'],
+      fetch: api.fetch,
+    });
+    expect(await runTest(plugin, { settings, hosts: ['llm.example'], fetch: api.fetch })).toEqual(
+      expect.objectContaining({ value: expect.objectContaining({ ok: true }) as unknown }),
+    );
+    expect(api.requests.map((r) => [r.path, r.headers.get('authorization')])).toEqual([
+      ['/api/chat', 'Bearer proxy-token'],
+      ['/api/show', 'Bearer proxy-token'],
+    ]);
+  });
+
+  it('thinks only when the admin lets it, with room for it', async () => {
+    const { api, run } = setup();
+    api.chats.push(ollamaAnswered(overviewAnswer('Lead.'), { input: 10, output: 10 }));
+    await run(digestOf([article(1, tech)]), {
+      settings: { ...OLLAMA, thinking: true },
+      userSettings: { length: 'brief' },
+    });
+    expect(api.bodiesTo('/api/chat')[0]).toMatchObject({
+      think: true,
+      options: { num_predict: 6_000 },
+    });
+  });
+
+  it('adds nothing when Ollama cuts the answer off or fails', async () => {
+    const { api, run } = setup();
+    api.chats.push(ollamaAnswered(overviewAnswer('Lead.'), { input: 10, output: 4000 }, 'length'));
+    const cut = await run(digestOf([article(1, tech)]), { settings: OLLAMA });
+    expect(cut.value).toEqual(NOTHING);
+    expect(outcomeOf(cut.context.logs)).toBe('invalid');
+    api.chats.push({ status: 500, error: 'model runner has unexpectedly stopped' });
+    const failed = await run(digestOf([article(1, tech)]), { settings: OLLAMA });
+    expect(failed.value).toEqual(NOTHING);
+    expect(outcomeOf(failed.context.logs)).toBe('failed');
+    expect(failed.context.logs).toContainEqual(
+      expect.objectContaining({
+        message: 'digest request failed',
+        fields: expect.objectContaining({
+          provider: 'ollama',
+          error: expect.stringContaining('HTTP 500') as unknown,
+        }) as unknown,
+      }),
+    );
+  });
+
+  it('writes the overview with a server of the OpenAI API, sending the key only when set', async () => {
+    const { api, storage } = setup();
+    const answer = overviewAnswer('Lead.', [
+      { section: 'Science', points: [{ text: 'Rain.', refs: ['a1'] }] },
+    ]);
+    api.completions.push(completed(answer, { input: 700, output: 100 }), completed(answer, null));
+    const options = { settings: OPENAI, hosts: ['llm.lan'] };
+    const keyed = await runHook(plugin, 'digest.compose', digestOf([article(1, weather)]), {
+      ...options,
+      settings: { ...OPENAI, localApiKey: 'local-key' },
+      fetch: api.fetch,
+      storage,
+    });
+    expect(keyed.value?.sections).toEqual([
+      { heading: 'Science', list: false, items: [{ text: 'Rain.', entries: [1] }] },
+    ]);
+    expect(api.requests[0]?.path).toBe('/v1/chat/completions');
+    expect(api.requests[0]?.headers.get('authorization')).toBe('Bearer local-key');
+    expect(api.requests[0]?.body).toMatchObject({
+      model: 'qwen3:8b',
+      max_tokens: 4_000,
+      response_format: {
+        type: 'json_schema',
+        json_schema: { name: 'digest', strict: true, schema: sectionsFormat(NAMES).schema },
+      },
+    });
+    expect(chatTurns(api.requests[0]?.body)[0]?.content.startsWith(OVERVIEW_SYSTEM)).toBe(true);
+    expect(await storage.get(MONTH)).toBe(800);
+    // Without a key, no authorization; without usage, tokens counted by estimate.
+    await runHook(plugin, 'digest.compose', digestOf([article(1, weather)]), {
+      ...options,
+      fetch: api.fetch,
+      storage,
+    });
+    expect(api.requests[1]?.headers.has('authorization')).toBe(false);
+    expect(await storage.get(MONTH)).toBeGreaterThan(1_000);
+  });
+
+  it('adds nothing when the OpenAI API answer is refused or cut off', async () => {
+    const { api } = setup();
+    for (const [answer, outcome] of [
+      [completed(overviewAnswer('Lead.'), { input: 1, output: 1 }, 'content_filter'), 'refused'],
+      [completed(overviewAnswer('Lead.'), { input: 1, output: 1 }, 'length'), 'invalid'],
+    ] as const) {
+      api.completions.push(answer);
+      const { value, context } = await runHook(
+        plugin,
+        'digest.compose',
+        digestOf([article(1, tech)]),
+        { settings: OPENAI, hosts: ['llm.lan'], fetch: api.fetch },
+      );
+      expect(value).toEqual(NOTHING);
+      expect(outcomeOf(context.logs)).toBe(outcome);
+    }
+  });
+
+  it('reads the newest articles its context holds, in at most 6 parts, one at a time', async () => {
+    const { api, run } = setup();
+    const entries = [...many(tech, 1, 150), ...many(weather, 1001, 150), ...many(sport, 2001, 150)];
+    const capacity = { kind: 'context', contextTokens: 16_384, thinking: false } as const;
+    const plan = planOf(
+      digestOf(entries.slice(0, 100), entries.slice(100)),
+      instanceSettings.parse(OLLAMA),
+      userSettings.parse({}),
+      capacity,
+    );
+    expect(plan?.parts?.length).toBe(6);
+    expect(plan?.chosen).toBe(450);
+    const read = plan?.entries.length ?? 0;
+    expect(read).toBeGreaterThan(60);
+    expect(read).toBeLessThan(450);
+    // The newest, in the digest's order, and refs only for them.
+    expect(plan?.entries.map((entry) => entry.id)).toEqual(entries.slice(0, read).map((e) => e.id));
+    expect(plan?.ids.size).toBe(read);
+    for (let i = 0; i < 6; i++)
+      api.chats.push(ollamaAnswered(chipsPart, { input: 9_000, output: 300 }));
+    api.chats.push(
+      ollamaAnswered(overviewAnswer('Chips.', chipsPoints), { input: 2_000, output: 400 }),
+    );
+    const { value } = await run(digestOf(entries.slice(0, 100), entries.slice(100)), {
+      settings: OLLAMA,
+    });
+    expect(value).toEqual({ overview: 'Chips.', sections: chipsSections });
+    expect(api.maxInFlight).toBe(1);
+    const bodies = api.bodiesTo('/api/chat');
+    expect(bodies).toHaveLength(7);
+    expect(chatTurns(bodies[0])[0]?.content.startsWith(PART_SYSTEM)).toBe(true);
+    expect(bodies[0]?.options).toMatchObject({ num_predict: 2_000 });
+    expect(chatTurns(bodies[6])[0]?.content.startsWith(MERGE_SYSTEM)).toBe(true);
+    expect(chatTurns(bodies[6])[1]?.content).toContain(
+      `The digest has 450 unread articles; these are the ${String(read)} newest.`,
+    );
+    // Each part fits the context, its prompt estimated at 3 characters a token.
+    for (const body of bodies.slice(0, 6)) {
+      const text = chatTurns(body)
+        .map((turn) => turn.content)
+        .join('');
+      expect(estimateTokens(text) + 2_000).toBeLessThan(16_384);
+    }
+  });
+
+  /** Parts a self-hosted model with the default context reads these entries in. */
+  const partsFor = (entries: DigestEntry[]) =>
+    planOf(digestOf(entries), instanceSettings.parse(OLLAMA), userSettings.parse({}), {
+      kind: 'context',
+      contextTokens: 16_384,
+      thinking: false,
+    })?.parts?.length ?? 0;
+
+  it('reads no more parts than the request merging them holds', () => {
+    const entries = [...many(tech, 1, 150), ...many(weather, 1001, 150)];
+    const planWith = (contextTokens: number, length: 'brief' | 'detailed' = 'brief') =>
+      planOf(digestOf(entries), instanceSettings.parse(OLLAMA), userSettings.parse({ length }), {
+        kind: 'context',
+        contextTokens,
+        thinking: false,
+      });
+    const small = planWith(8_192);
+    expect(small?.maxParts).toBeGreaterThan(1);
+    expect(small?.maxParts).toBeLessThan(6);
+    expect(small?.parts?.length).toBe(small?.maxParts);
+    // The merge's prompt, with each part's themes, and its output fit the context.
+    const merge = small?.planned.at(-1);
+    expect((merge?.input ?? 0) + (merge?.output ?? 0)).toBeLessThan(8_192);
+    // A detailed overview takes at most half the context, and still leaves room for its parts.
+    const detailed = planWith(8_192, 'detailed');
+    expect(detailed?.output.overview).toBe(4_096);
+    expect(detailed?.maxParts).toBeLessThan(small?.maxParts ?? 0);
+    const last = detailed?.planned.at(-1);
+    expect((last?.input ?? 0) + (last?.output ?? 0)).toBeLessThan(8_192);
+    expect(planWith(65_536)?.maxParts).toBe(6);
+  });
+
+  it('reads parts at once up to the requests the admin allows', async () => {
+    const { api, run } = setup();
+    const entries = [...many(tech, 1, 30), ...many(weather, 1001, 30)];
+    const parts = partsFor(entries);
+    expect(parts).toBeGreaterThan(2);
+    for (let i = 0; i < parts; i++)
+      api.chats.push(ollamaAnswered(chipsPart, { input: 10, output: 10 }));
+    api.chats.push(
+      ollamaAnswered(overviewAnswer('Chips.', chipsPoints), { input: 10, output: 10 }),
+    );
+    await run(digestOf(entries), { settings: { ...OLLAMA, parallelRequests: 2 } });
+    expect(api.bodiesTo('/api/chat')).toHaveLength(parts + 1);
+    expect(api.maxInFlight).toBe(2);
+  });
+
+  it('leaves out the parts there was no time to start, saying so', async () => {
+    const { api, storage, userStorage } = setup();
+    const entries = [...many(tech, 1, 30), ...many(weather, 1001, 30)];
+    const parts = partsFor(entries);
+    api.chats.push(
+      ollamaAnswered(chipsPart, { input: 10, output: 10 }),
+      'hang',
+      ollamaAnswered(overviewAnswer('Chips.', chipsPoints), { input: 10, output: 10 }),
+    );
+    const result = await compose({
+      provider: providerFor(instanceSettings.parse(OLLAMA), api.fetch),
+      settings: instanceSettings.parse(OLLAMA),
+      userSettings: userSettings.parse({}),
+      input: digestOf(entries),
+      storage,
+      userStorage,
+      logger: quiet,
+      signal: new AbortController().signal,
+      deadline: Date.now() + 500,
+      now: () => new Date(),
+    });
+    // The first part answered, the second hung until the parts' time ended, the rest never began.
+    expect(api.bodiesTo('/api/chat')).toHaveLength(3);
+    expect(result.outcome).toBe('partial');
+    expect(result.overview).toMatch(
+      new RegExp(
+        `^Chips\\.\\n\\nThis overview covers \\d+ of 60 articles: of the ${String(parts)} parts they were read in, ${String(parts - 1)} ran out of time\\.$`,
+      ),
+    );
+  });
+});
+
+describe('test with a self-hosted model', () => {
+  const testWith = (api: FakeApi, settings: Record<string, unknown>, hosts?: string[]) =>
+    runTest(plugin, { settings, fetch: api.fetch, ...(hosts && { hosts }) });
+
+  it('checks Ollama has the model, with the context and thinking set', async () => {
+    const api = new FakeApi();
+    expect((await testWith(api, OLLAMA)).value).toEqual({
+      ok: true,
+      message:
+        "Ollama at ollama:11434 has qwen3:8b, with 16,384 tokens of context. Tokens this month: yours 0 of 1,000,000, the server's 0 of 10,000,000.",
+    });
+    expect(api.requests[0]).toMatchObject({ path: '/api/show', body: { model: 'qwen3:8b' } });
+    expect((await testWith(api, { ...OLLAMA, contextTokens: 65_536 })).value).toEqual({
+      ok: false,
+      message:
+        'qwen3:8b takes at most 40,960 tokens of context, fewer than the 65,536 set: lower Context.',
+    });
+    api.show = { model_info: {}, capabilities: ['completion'] };
+    expect((await testWith(api, { ...OLLAMA, thinking: true })).value.message).toBe(
+      'qwen3:8b does not think: turn Thinking off.',
+    );
+    api.show = { status: 404, error: "model 'qwen3:8b' not found" };
+    expect((await testWith(api, OLLAMA)).value).toEqual({
+      ok: false,
+      message:
+        'qwen3:8b is not on the Ollama server at ollama:11434: pull it there with `ollama pull qwen3:8b`.',
+    });
+  });
+
+  it('says what to change when the server refuses to reach the host', async () => {
+    const api = new FakeApi();
+    api.refuse = new TypeError('ollama is not approved for the plugin digest-summary');
+    expect((await testWith(api, OLLAMA)).value.message).toBe(
+      'ollama:11434 is not approved for this plugin: add it under Approved hosts',
+    );
+    api.refuse = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('172.18.0.4 is a private address'), {
+        code: 'blocked_address',
+      }),
+    });
+    expect((await testWith(api, OLLAMA)).value.message).toBe(
+      "ollama:11434 is on a private network: the server's operator must add it to PLUGIN_TRUSTED_HOSTS",
+    );
+    api.refuse = new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED') });
+    expect((await testWith(api, OLLAMA)).value.message).toBe(
+      'ollama:11434 could not be reached: connect ECONNREFUSED',
+    );
+  });
+
+  it('checks the OpenAI API server lists the model, and takes the key', async () => {
+    const api = new FakeApi();
+    expect((await testWith(api, OPENAI, ['llm.lan'])).value).toMatchObject({
+      ok: true,
+      message: expect.stringMatching(/^llm\.lan:8080 has qwen3:8b\. Tokens this month/) as unknown,
+    });
+    expect(api.requests[0]?.path).toBe('/v1/models');
+    api.models = ['gemma3:12b', 'llama3.1:8b'];
+    expect((await testWith(api, OPENAI, ['llm.lan'])).value.message).toBe(
+      'llm.lan:8080 has no model qwen3:8b; it has gemma3:12b, llama3.1:8b.',
+    );
+    api.models = { status: 401, error: 'invalid_api_key' };
+    expect((await testWith(api, OPENAI, ['llm.lan'])).value.message).toBe(
+      'llm.lan:8080 refused the API key (HTTP 401): check it in the server’s settings.',
+    );
+  });
+});
+
+describe('estimate with a self-hosted model', () => {
+  it('says what its context holds and that it costs nothing a token, and how long it would take', async () => {
+    const context = setup();
+    const entries = [...many(tech, 1, 150), ...many(weather, 1001, 150)];
+    const digest = digestOf(entries.slice(0, 100), entries.slice(100));
+    const estimateNow = async () =>
+      (
+        await runAction(plugin, 'estimate', {
+          settings: OLLAMA,
+          fetch: context.api.fetch,
+          storage: context.storage,
+          userStorage: context.userStorage,
+          digest,
+        })
+      ).value.message;
+    const first = await estimateNow();
+    expect(context.api.requests).toEqual([]);
+    expect(first).toMatch(
+      /^A test digest now: \d+ articles in 7 requests to qwen3:8b on Ollama, about [\d,]+ tokens: the newest \d+ of 300, as many as 16,384 tokens of context hold in 6 parts\. It runs on your own server, at no charge per token\.$/,
+    );
+    await context.storage.set('speed', { prompt: 2_000, output: 40 });
+    expect(await estimateNow()).toMatch(
+      /at no charge per token\. At the speed it last answered at, it would take up to about \d+ minutes, longer than the 5 minutes a digest waits, so parts would be left out\.$/,
+    );
+    await context.storage.set('speed', { prompt: 50_000, output: 5_000 });
+    expect(await estimateNow()).toMatch(/it would take up to about 1 minute\.$/);
   });
 });

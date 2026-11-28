@@ -1,0 +1,13 @@
+# Runs Ollama on the host's NVIDIA GPUs, standalone (after compose.yaml in this folder's
+# COMPOSE_FILE) or inside Newses' project (after compose.ollama.yaml in Newses' COMPOSE_FILE).
+# Needs the NVIDIA driver and the NVIDIA Container Toolkit on the host (Docker Desktop has it
+# built in); `docker run --rm --gpus all ubuntu nvidia-smi` checks it.
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
