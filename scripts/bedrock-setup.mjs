@@ -523,6 +523,22 @@ if (!values['no-check']) {
     await sleep(10_000);
   }
   console.log(result.ok ? ` ${result.message}` : `\n${result.message}`);
+  // AWS holds back models from the account one by one, so the others may work meanwhile.
+  if (!result.ok && result.message.startsWith('The AWS account may not use')) {
+    console.log('Checking the other models…');
+    for (const other of MODELS.filter((each) => each !== model)) {
+      const otherSettings = instanceSettings.safeParse({ ...settings, model: other });
+      if (!otherSettings.success) {
+        console.log(`  ${other}: not within this geography`);
+        continue;
+      }
+      const otherResult = await bedrockProvider(
+        { ...otherSettings.data, bedrockApiKey: key },
+        globalThis.fetch,
+      ).check(AbortSignal.timeout(30_000));
+      console.log(`  ${other}: ${otherResult.ok ? 'works' : otherResult.message}`);
+    }
+  }
   if (!result.ok)
     console.log(
       'The key was created: once the cause is fixed, "Send test" in Newses checks it again.',

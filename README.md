@@ -238,7 +238,10 @@ A request that fails, is declined, or runs out of time leaves the digest without
 
 - a region whose host is not approved: add it under Approved hosts;
 - a key refused (HTTP 401): enter a current one;
-- a key that may not use the model in the region (HTTP 403): the IAM user's policy, or the account's access to the model;
+- a request denied (HTTP 403), with what to change:
+  - the account may not use the model yet: AWS holds some models back from new or little-used accounts, and only AWS Support can lift it, so choose another model meanwhile;
+  - the account has not turned the model on: `scripts/bedrock-setup.mjs` does, or step 1 of [Amazon Bedrock](#amazon-bedrock);
+  - the IAM user's policy does not allow it, such as a policy for another region: rerun `scripts/bedrock-setup.mjs` with the region Newses uses;
 - a model or profile the region does not have (HTTP 404 or 400, with Bedrock's message);
 - the account's quota used up for now (HTTP 429).
 
