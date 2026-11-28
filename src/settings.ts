@@ -2,13 +2,73 @@ import { DIGEST_LIMITS, feeds, multiline, secret, shownWhen, url } from '@newses
 import { z } from 'zod';
 
 /**
- * Who writes the overview: Claude through the Anthropic API, a model on an Ollama server, or one
- * on a server speaking the OpenAI chat completions API (llama.cpp, vLLM, LM Studio, LocalAI…).
+ * Who writes the overview: Claude through the Anthropic API or through Amazon Bedrock, a model on
+ * an Ollama server, or one on a server speaking the OpenAI chat completions API (llama.cpp, vLLM,
+ * LM Studio, LocalAI…).
  */
-export const PROVIDERS = ['anthropic', 'ollama', 'openai'] as const;
+export const PROVIDERS = ['anthropic', 'bedrock', 'ollama', 'openai'] as const;
 
 /** The Claude models an admin can choose: the current Opus, Sonnet, and Haiku. */
 export const MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'] as const;
+
+/**
+ * Where Bedrock runs a request sent to its region: in any region worldwide, at Anthropic's list
+ * prices, or only within the region's geography (the US, the EU, Australia, Japan), for 10% more.
+ */
+export const BEDROCK_ROUTINGS = ['global', 'geography'] as const;
+
+/** An AWS region's code, such as `us-east-1` or `ap-southeast-2`. */
+const BEDROCK_REGION = /^[a-z]{2}(-[a-z]+)+-\d{1,2}$/;
+
+/**
+ * Bedrock's geographic inference profiles for the Claude models an admin can choose: the regions
+ * requests may be sent to, and the models each has. Canada's regions use the US profile, which
+ * all three models have (https://docs.aws.amazon.com/bedrock/latest/userguide/, the model cards,
+ * November 2026). Other regions route globally only.
+ */
+export const BEDROCK_GEOGRAPHIES = {
+  us: {
+    name: 'the US',
+    regions: ['us-east-1', 'us-east-2', 'us-west-1', 'us-west-2', 'ca-central-1', 'ca-west-1'],
+    models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+  },
+  eu: {
+    name: 'the EU',
+    regions: [
+      'eu-central-1',
+      'eu-central-2',
+      'eu-north-1',
+      'eu-south-1',
+      'eu-south-2',
+      'eu-west-1',
+      'eu-west-2',
+      'eu-west-3',
+    ],
+    models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+  },
+  au: {
+    name: 'Australia',
+    regions: ['ap-southeast-2', 'ap-southeast-4'],
+    models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+  },
+  jp: {
+    name: 'Japan',
+    regions: ['ap-northeast-1', 'ap-northeast-3'],
+    models: ['claude-opus-5-5', 'claude-haiku-5-5'],
+  },
+} as const satisfies Record<
+  string,
+  { name: string; regions: readonly string[]; models: readonly (typeof MODELS)[number][] }
+>;
+
+export type BedrockGeography = keyof typeof BEDROCK_GEOGRAPHIES;
+
+/** The geography a region's requests stay within, when Bedrock has one there. */
+export function geographyOf(region: string): BedrockGeography | null {
+  for (const [geography, { regions }] of Object.entries(BEDROCK_GEOGRAPHIES))
+    if ((regions as readonly string[]).includes(region)) return geography as BedrockGeography;
+  return null;
+}
 
 /** How much the model thinks before it writes. */
 export const EFFORTS = ['low', 'medium', 'high'] as const;
@@ -44,21 +104,34 @@ export const DEFAULT_CONTEXT_TOKENS = 16_384;
 
 const tokens = z.number().int().min(0).max(1_000_000_000);
 
-/** Settings the form shows only for Claude, for a self-hosted model, or for Ollama. */
+/**
+ * Settings the form shows only for Anthropic, for Claude from either, for Bedrock, for a
+ * self-hosted model, or for Ollama.
+ */
 const anthropicOnly = { provider: ['anthropic'] } as const;
+const claude = { provider: ['anthropic', 'bedrock'] } as const;
+const bedrockOnly = { provider: ['bedrock'] } as const;
 const selfHosted = { provider: ['ollama', 'openai'] } as const;
 const ollamaOnly = { provider: ['ollama'] } as const;
 
 /**
  * What an admin sets for the server: who writes the overview and how it is reached, the model,
- * the budgets, and what users may add. Anthropic needs the API key; a self-hosted server, its URL.
+ * the budgets, and what users may add. Anthropic needs the API key; Bedrock, its own API key; a
+ * self-hosted server, its URL.
  */
 export const instanceSettings = z
   .object({
     provider: z.enum(PROVIDERS).default('anthropic'),
     apiKey: shownWhen(anthropicOnly, secret().optional()),
-    model: shownWhen(anthropicOnly, z.enum(MODELS).default('claude-opus-5-5')),
-    effort: shownWhen(anthropicOnly, z.enum(EFFORTS).default('low')),
+    model: shownWhen(claude, z.enum(MODELS).default('claude-opus-5-5')),
+    effort: shownWhen(claude, z.enum(EFFORTS).default('low')),
+    // Never the Anthropic key, which is sent only to Anthropic.
+    bedrockApiKey: shownWhen(bedrockOnly, secret().optional()),
+    bedrockRegion: shownWhen(
+      bedrockOnly,
+      z.string().trim().toLowerCase().regex(BEDROCK_REGION).default('us-east-1'),
+    ),
+    bedrockRouting: shownWhen(bedrockOnly, z.enum(BEDROCK_ROUTINGS).default('global')),
     baseUrl: shownWhen(selfHosted, url().optional()),
     // Never the Anthropic key, which is sent only to Anthropic.
     localApiKey: shownWhen(selfHosted, secret().optional()),
@@ -80,7 +153,32 @@ export const instanceSettings = z
         path: ['apiKey'],
         message: 'Anthropic needs an API key',
       });
-    if (settings.provider !== 'anthropic' && !settings.baseUrl)
+    if (settings.provider === 'bedrock') {
+      if (!settings.bedrockApiKey)
+        context.addIssue({
+          code: 'custom',
+          path: ['bedrockApiKey'],
+          message: 'Bedrock needs an API key',
+        });
+      if (settings.bedrockRouting === 'geography') {
+        const geography = geographyOf(settings.bedrockRegion);
+        if (!geography)
+          context.addIssue({
+            code: 'custom',
+            path: ['bedrockRouting'],
+            message: `Bedrock routes requests from ${settings.bedrockRegion} only globally`,
+          });
+        else if (
+          !(BEDROCK_GEOGRAPHIES[geography].models as readonly string[]).includes(settings.model)
+        )
+          context.addIssue({
+            code: 'custom',
+            path: ['bedrockRouting'],
+            message: `Bedrock has ${settings.model} within ${BEDROCK_GEOGRAPHIES[geography].name} only globally`,
+          });
+      }
+    }
+    if ((settings.provider === 'ollama' || settings.provider === 'openai') && !settings.baseUrl)
       context.addIssue({
         code: 'custom',
         path: ['baseUrl'],

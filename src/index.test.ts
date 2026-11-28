@@ -20,7 +20,7 @@ import {
   readSections,
   sectionsFormat,
 } from './prompts.js';
-import { costOf, dollars, tokensIn } from './prices.js';
+import { costOf, dollars, premiumOf, tokensIn } from './prices.js';
 import { providerFor } from './providers/index.js';
 import { DEFAULT_SECTIONS, instanceSettings, userSettings } from './settings.js';
 import { FakeApi } from './test/fake-api.js';
@@ -118,7 +118,24 @@ describe('digest summary plugin', () => {
       version: string;
     };
     expect(plugin.version).toBe(pkg.version);
-    expect(plugin.hosts).toEqual(['api.anthropic.com', 'ollama']);
+    expect(plugin.hosts).toEqual([
+      'api.anthropic.com',
+      ...[
+        'us-east-1',
+        'us-east-2',
+        'us-west-2',
+        'ca-central-1',
+        'eu-central-1',
+        'eu-west-1',
+        'eu-west-2',
+        'eu-west-3',
+        'ap-northeast-1',
+        'ap-southeast-2',
+      ].map((region) => `bedrock-runtime.${region}.amazonaws.com`),
+      'ollama',
+    ]);
+    // Within the server's limit of hosts a plugin may ask for.
+    expect(plugin.hosts?.length).toBeLessThanOrEqual(20);
     expect(Object.keys(plugin.hooks)).toEqual(['digest.compose', 'test']);
     expect(Object.keys(plugin.actions ?? {})).toEqual(['estimate']);
   });
@@ -129,6 +146,8 @@ describe('digest summary plugin', () => {
       provider: 'anthropic',
       model: 'claude-opus-5-5',
       effort: 'low',
+      bedrockRegion: 'us-east-1',
+      bedrockRouting: 'global',
       localModel: 'qwen3:8b',
       contextTokens: 16_384,
       parallelRequests: 1,
@@ -828,6 +847,15 @@ describe('prices', () => {
     expect(costOf('claude-haiku-5-5', [part, part])).toBeCloseTo(0.02);
     expect(costOf('claude-haiku-5-5', [{ ...part, input: 100_001 }])).toBeCloseTo(0.05);
     expect([dollars(0.953), dollars(0.004)]).toEqual(['about $0.95', 'less than $0.01']);
+    // Bedrock within a geography: 10% over list prices.
+    expect(costOf('claude-opus-5-5', [million], 1.1)).toBeCloseTo(4.4);
+    expect(
+      [
+        { provider: 'anthropic', bedrockRouting: 'geography' },
+        { provider: 'bedrock', bedrockRouting: 'global' },
+        { provider: 'bedrock', bedrockRouting: 'geography' },
+      ].map((settings) => premiumOf(settings as Parameters<typeof premiumOf>[0])),
+    ).toEqual([1, 1, 1.1]);
   });
 });
 
@@ -1248,13 +1276,191 @@ describe('estimate with a self-hosted model', () => {
   });
 });
 
+const BEDROCK = { provider: 'bedrock', bedrockApiKey: 'ABSKQmVkcm9ja0FQSUtleS10ZXN0' };
+
+describe('Amazon Bedrock', () => {
+  const overviewOn = (api: FakeApi, lead: string) =>
+    api.messages.push(answered(overviewAnswer(lead), { input: 900, output: 120 }));
+
+  it("writes the overview with Claude on Bedrock, sending only Bedrock's key to the region's runtime", async () => {
+    const { api, storage, run } = setup();
+    overviewOn(api, 'On Bedrock.');
+    // The Anthropic key is set too, and never sent to AWS.
+    const { value } = await run(digestOf([article(1, tech)]), { settings: BEDROCK });
+    expect(value).toEqual({ overview: 'On Bedrock.', sections: [] });
+    expect(await storage.get(MONTH)).toBe(1_020);
+    const [request] = api.requests;
+    expect(request).toMatchObject({
+      method: 'POST',
+      host: 'bedrock-runtime.us-east-1.amazonaws.com',
+      path: '/anthropic/v1/messages',
+    });
+    expect(request?.headers.get('x-api-key')).toBe(BEDROCK.bedrockApiKey);
+    expect(request?.headers.get('authorization')).toBeNull();
+    expect([...(request?.headers.values() ?? [])].join(' ')).not.toContain('sk-ant');
+    // Bedrock has no server-side fallback: no beta, no fallbacks.
+    expect(request?.headers.get('anthropic-beta')).toBeNull();
+    const body = request?.body ?? {};
+    expect(body).not.toHaveProperty('fallbacks');
+    expect(body).toMatchObject({
+      model: 'global.anthropic.claude-opus-5-5',
+      output_config: { effort: 'low', format: { type: 'json_schema' } },
+      system: [{ cache_control: { type: 'ephemeral' } }, {}],
+    });
+  });
+
+  it("routes within the region's geography when the admin chooses, with the model and effort set", async () => {
+    const { api, run } = setup();
+    overviewOn(api, 'In the EU.');
+    const settings = {
+      ...BEDROCK,
+      bedrockRegion: 'eu-west-1',
+      bedrockRouting: 'geography',
+      model: 'claude-haiku-5-5',
+      effort: 'medium',
+    };
+    expect((await run(digestOf([article(1, tech)]), { settings })).value?.overview).toBe(
+      'In the EU.',
+    );
+    expect(api.requests[0]?.host).toBe('bedrock-runtime.eu-west-1.amazonaws.com');
+    expect(api.requests[0]?.body).toMatchObject({
+      model: 'eu.anthropic.claude-haiku-5-5',
+      output_config: { effort: 'medium' },
+    });
+  });
+
+  it('needs its key and a region, and refuses a geography Bedrock does not have there', () => {
+    const issuesOf = (settings: Record<string, unknown>) =>
+      instanceSettings
+        .safeParse({ ...BEDROCK, ...settings })
+        .error?.issues.map((issue) => [issue.path[0], issue.message]);
+    expect(issuesOf({ bedrockApiKey: undefined })).toEqual([
+      ['bedrockApiKey', 'Bedrock needs an API key'],
+    ]);
+    expect(issuesOf({ bedrockRegion: 'US East' })?.[0]?.[0]).toBe('bedrockRegion');
+    expect(issuesOf({ bedrockRegion: 'sa-east-1', bedrockRouting: 'geography' })).toEqual([
+      ['bedrockRouting', 'Bedrock routes requests from sa-east-1 only globally'],
+    ]);
+    expect(
+      issuesOf({
+        bedrockRegion: 'ap-northeast-1',
+        bedrockRouting: 'geography',
+        model: 'claude-sonnet-5-5',
+      }),
+    ).toEqual([['bedrockRouting', 'Bedrock has claude-sonnet-5-5 within Japan only globally']]);
+    for (const settings of [
+      { bedrockRegion: 'ap-northeast-1', bedrockRouting: 'geography' },
+      { bedrockRegion: 'ca-central-1', bedrockRouting: 'geography' },
+      { bedrockRegion: 'sa-east-1' },
+    ])
+      expect(issuesOf(settings)).toBeUndefined();
+    // An Anthropic key alone is not one for Bedrock.
+    expect(instanceSettings.safeParse({ ...SETTINGS, provider: 'bedrock' }).success).toBe(false);
+  });
+
+  it('adds nothing when Claude on Bedrock declines or fails', async () => {
+    for (const [answer, outcome] of [
+      [refused, 'refused'],
+      [{ status: 403, error: 'AccessDeniedException' }, 'failed'],
+    ] as const) {
+      const { api, run } = setup();
+      api.messages.push(answer);
+      const { value, context } = await run(digestOf([article(1, tech)]), { settings: BEDROCK });
+      expect([outcome, value]).toEqual([outcome, NOTHING]);
+      expect(outcomeOf(context.logs)).toBe(outcome);
+      expect(api.requests).toHaveLength(1);
+    }
+  });
+});
+
+describe('test with Bedrock', () => {
+  const testWith = (api: FakeApi, settings: Record<string, unknown> = {}) =>
+    runTest(plugin, { settings: { ...BEDROCK, ...settings }, fetch: api.fetch });
+
+  it('checks the key with a request of a few tokens, and says what to change when it fails', async () => {
+    const api = new FakeApi();
+    api.messages.push(answered('Hello', { input: 8, output: 2 }));
+    expect((await testWith(api)).value).toEqual({
+      ok: true,
+      message:
+        "The Bedrock API key works with global.anthropic.claude-opus-5-5 in us-east-1. Tokens this month: yours 0 of 1,000,000, the server's 0 of 10,000,000.",
+    });
+    expect(api.requests[0]).toMatchObject({
+      host: 'bedrock-runtime.us-east-1.amazonaws.com',
+      path: '/anthropic/v1/messages',
+      body: { model: 'global.anthropic.claude-opus-5-5', max_tokens: 16 },
+    });
+
+    api.messages.push({
+      status: 401,
+      error: 'The security token included in the request is invalid.',
+    });
+    expect((await testWith(api)).value).toEqual({
+      ok: false,
+      message: 'Bedrock refused the API key (HTTP 401): check it in the server’s settings',
+    });
+    api.messages.push({ status: 403, error: 'You don’t have access to the model.' });
+    expect(
+      (await testWith(api, { bedrockRegion: 'eu-west-1', bedrockRouting: 'geography' })).value
+        .message,
+    ).toBe(
+      'The Bedrock API key may not use claude-opus-5-5 in eu-west-1, within the EU (HTTP 403): its IAM user needs bedrock:InvokeModel and bedrock:CallWithBearerToken, and the AWS account access to the model: You don’t have access to the model.',
+    );
+    api.messages.push({ status: 429, error: 'Too many requests' });
+    expect((await testWith(api)).value.message).toBe(
+      'Rate limited by Bedrock (HTTP 429): the account’s quota for claude-opus-5-5 in us-east-1 is used up for now',
+    );
+  });
+
+  it("says to approve the region's host when it is not approved", async () => {
+    const api = new FakeApi();
+    expect((await testWith(api, { bedrockRegion: 'sa-east-1' })).value).toEqual({
+      ok: false,
+      message:
+        'bedrock-runtime.sa-east-1.amazonaws.com is not approved for this plugin: add it under Approved hosts',
+    });
+    expect(api.requests).toEqual([]);
+  });
+});
+
+describe('estimate with Bedrock', () => {
+  it("prices it at Anthropic's list prices globally, and 10% more within a geography", async () => {
+    const context = setup();
+    const entries = [...many(tech, 1, 150), ...many(weather, 1001, 150)];
+    const digest = digestOf(entries.slice(0, 100), entries.slice(100));
+    const estimateNow = async (settings: Record<string, unknown>) =>
+      (
+        await runAction(plugin, 'estimate', {
+          settings: { ...BEDROCK, ...settings },
+          fetch: context.api.fetch,
+          storage: context.storage,
+          userStorage: context.userStorage,
+          digest,
+        })
+      ).value.message;
+    const planned =
+      planOf(digest, instanceSettings.parse(BEDROCK), userSettings.parse({}))?.planned ?? [];
+    const tokens = new Intl.NumberFormat('en').format(tokensIn(planned));
+    expect(await estimateNow({})).toBe(
+      `A test digest now: 300 articles in 3 requests to claude-opus-5-5 at low effort on Bedrock in us-east-1, about ${tokens} tokens, ${dollars(costOf('claude-opus-5-5', planned))}. The output is estimated.`,
+    );
+    expect(await estimateNow({ bedrockRegion: 'eu-central-1', bedrockRouting: 'geography' })).toBe(
+      `A test digest now: 300 articles in 3 requests to claude-opus-5-5 at low effort on Bedrock in eu-central-1, within the EU, about ${tokens} tokens, ${dollars(costOf('claude-opus-5-5', planned, 1.1))}. The output is estimated.`,
+    );
+    expect(context.api.requests).toEqual([]);
+  });
+});
+
 describe('settings by provider', () => {
   const shownWhenOf = (name: keyof typeof instanceSettings.shape) =>
     (instanceSettings.shape[name].meta()?.newses as { shownWhen?: unknown } | undefined)?.shownWhen;
 
   it("shows each provider's own settings only, and the budgets always", () => {
-    for (const name of ['apiKey', 'model', 'effort'] as const)
-      expect(shownWhenOf(name)).toEqual({ provider: ['anthropic'] });
+    expect(shownWhenOf('apiKey')).toEqual({ provider: ['anthropic'] });
+    for (const name of ['model', 'effort'] as const)
+      expect(shownWhenOf(name)).toEqual({ provider: ['anthropic', 'bedrock'] });
+    for (const name of ['bedrockApiKey', 'bedrockRegion', 'bedrockRouting'] as const)
+      expect(shownWhenOf(name)).toEqual({ provider: ['bedrock'] });
     for (const name of [
       'baseUrl',
       'localApiKey',
@@ -1273,6 +1479,7 @@ describe('settings by provider', () => {
       expect(shownWhenOf(name)).toBeUndefined();
     // Still secrets and a URL, with the marks shownWhen keeps.
     expect(instanceSettings.shape.apiKey.unwrap().meta()?.newses).toEqual({ secret: true });
+    expect(instanceSettings.shape.bedrockApiKey.unwrap().meta()?.newses).toEqual({ secret: true });
     expect(instanceSettings.shape.baseUrl.unwrap().meta()?.newses).toEqual({ url: true });
   });
 });

@@ -26,7 +26,7 @@ import {
   sectionsFormat,
   sectionsOf,
 } from './prompts.js';
-import { costOf, dollars, type RequestTokens, tokensIn } from './prices.js';
+import { costOf, dollars, premiumOf, type RequestTokens, tokensIn } from './prices.js';
 import {
   DEFAULT_SECTIONS,
   INSTRUCTIONS_LENGTH,
@@ -441,7 +441,7 @@ export async function estimate(options: {
     return `A test digest now: ${articles}, about ${formatted(tokens)} tokens, more than the ${formatted(left)} left of this month's budget, so it would add nothing.`;
   const { capacity } = provider;
   if (capacity.kind === 'grow')
-    return `A test digest now: ${articles} in ${requests} to ${provider.label}, about ${formatted(tokens)} tokens, ${dollars(costOf(settings.model, plan.planned))}. The output is estimated.`;
+    return `A test digest now: ${articles} in ${requests} to ${provider.label}, about ${formatted(tokens)} tokens, ${dollars(costOf(settings.model, plan.planned, premiumOf(settings)))}. The output is estimated.`;
   const held =
     count < plan.chosen
       ? `: the newest ${formatted(count)} of ${formatted(plan.chosen)}, as many as ${formatted(capacity.contextTokens)} tokens of context hold in ${String(plan.maxParts)} ${plan.maxParts === 1 ? 'request' : 'parts'}`

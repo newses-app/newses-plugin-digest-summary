@@ -1,11 +1,12 @@
 # Newses digest summary plugin
 
-A [Newses](https://newses.app) server plugin that opens each user's email digest with an overview of what their unread articles are about: a lead on their common themes, then topic sections (world, politics, technology, sports…) whose points link the articles they draw on. Claude writes it through the Anthropic API, or a model you host yourself (Ollama, llama.cpp, vLLM, LM Studio…), with the sections, length, style, and instructions each user chooses.
+A [Newses](https://newses.app) server plugin that opens each user's email digest with an overview of what their unread articles are about: a lead on their common themes, then topic sections (world, politics, technology, sports…) whose points link the articles they draw on. Claude writes it through the Anthropic API or Amazon Bedrock, or a model you host yourself (Ollama, llama.cpp, vLLM, LM Studio…), with the sections, length, style, and instructions each user chooses.
 
 ## What is sent, and to whom
 
 - Requests go to the model an admin chooses:
   - **Anthropic:** `api.anthropic.com`, with the server's API key, under the terms of that key's Anthropic account.
+  - **Amazon Bedrock:** `bedrock-runtime.REGION.amazonaws.com` in the region the admin sets, with the server's Bedrock API key, under the terms of that key's AWS account. Bedrock runs each request in any region worldwide, or only within the region's geography, as the admin chooses.
   - **Self-hosted:** the server at the URL the admin sets, such as Ollama on the Newses stack's own Docker network. Nothing leaves your network unless that server is elsewhere.
 - What is sent, for each digest:
   - the digest's language;
@@ -21,7 +22,7 @@ A [Newses](https://newses.app) server plugin that opens each user's email digest
 
 ## Install
 
-The server's operator installs it at an exact version, `@newses/plugin-digest-summary@0.3.0`. It needs a server with plugin API 0.1.3 or later, which links the articles sections cite and shows only the settings of the model's provider. A self-hosted model on a private network, such as the Docker network, also needs a server that knows `PLUGIN_TRUSTED_HOSTS`.
+The server's operator installs it at an exact version, `@newses/plugin-digest-summary@0.3.1`. It needs a server with plugin API 0.1.3 or later, which links the articles sections cite and shows only the settings of the model's provider. A self-hosted model on a private network, such as the Docker network, also needs a server that knows `PLUGIN_TRUSTED_HOSTS`.
 
 - **Docker:** add it to `PLUGINS` in `.env` and start with the plugins override ([Self-hosting](https://newses.app/guide/self-hosting#plugins)).
 - **AWS:** add it to the stage's `plugins` in the deployment config, then `scripts/store-deploy-config.sh --apply --release STAGE` ([Plugins](https://newses.app/guide/plugins)).
@@ -30,8 +31,73 @@ Then, in Settings > Plugins:
 
 1. An admin chooses where the model comes from, then turns the plugin on for the server:
    - **Anthropic:** create an API key in the [Claude Console](https://platform.claude.com) (API keys), enter it, and approve the host `api.anthropic.com`.
+   - **Amazon Bedrock:** create a Bedrock API key with `scripts/bedrock-setup.mjs` (see [Amazon Bedrock](#amazon-bedrock)), choose "Amazon Bedrock (Claude)", enter the key and the region, and approve the region's host, such as `bedrock-runtime.us-east-1.amazonaws.com`.
    - **Self-hosted:** approve the model server's host (`ollama`), choose "Ollama, self-hosted" or the OpenAI API, and set the server's URL, the model, and its context (see [Self-hosted models](#self-hosted-models)).
 2. Each user who wants an overview turns it on for themselves under "For me", and chooses which feeds it reads, its sections, length, and style. "Send test" checks the key or the model server, says how many tokens this month used, and sends a test digest.
+
+## Amazon Bedrock
+
+Claude on Bedrock is billed to an AWS account, through Bedrock's Messages API at `https://bedrock-runtime.REGION.amazonaws.com/anthropic`, with a long-term Bedrock API key that belongs to an IAM user.
+
+In a checkout of this repository, `scripts/bedrock-setup.mjs` does steps 1 to 3, asking for the region, routing, IAM user, and how long the key lasts. It shows what it will change and asks first. It keeps the key in an SSM parameter of the region as a SecureString (`/newses/USER/bedrock-api-key`, `--ssm NAME`, or `--no-ssm`), and prints the command that reads it back. Then it checks the key with the plugin's own request and lists what to enter in Newses. Rerun it to replace the key: it keeps the user, offers to delete the earlier key, and at AWS's limit of 2 keys per user deletes one first. It needs the AWS CLI 2.27.42 or later, signed in to the account that pays, with permission to manage IAM users and Bedrock model access:
+
+```sh
+npm install && npm run build
+node scripts/bedrock-setup.mjs [--profile NAME] [--region us-east-1] [--routing global|geography] [--days 90]
+```
+
+By hand:
+
+1. **Model access:** the first request for each model subscribes the account to it in AWS Marketplace. The key's IAM user may not subscribe, so subscribe first with credentials that may: open Claude Opus, Sonnet, and Haiku 5.5 in the Bedrock console's playground, or run `aws bedrock create-foundation-model-agreement` with the offer token from `aws bedrock list-foundation-model-agreement-offers`. `aws bedrock get-foundation-model-availability --model-id anthropic.claude-opus-5-5` shows the access status.
+2. **An IAM user for the key**, allowed to invoke only these models through the region's inference profiles. In `bedrock-digest-policy.json`, with your region and account:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       { "Effect": "Allow", "Action": "bedrock:CallWithBearerToken", "Resource": "*" },
+       {
+         "Effect": "Allow",
+         "Action": "bedrock:InvokeModel",
+         "Resource": "arn:aws:bedrock:REGION:ACCOUNT:inference-profile/*.anthropic.claude-*-5-5"
+       },
+       {
+         "Effect": "Allow",
+         "Action": "bedrock:InvokeModel",
+         "Resource": [
+           "arn:aws:bedrock:*::foundation-model/anthropic.claude-*-5-5",
+           "arn:aws:bedrock:::foundation-model/anthropic.claude-*-5-5"
+         ],
+         "Condition": {
+           "StringLike": {
+             "bedrock:InferenceProfileArn": "arn:aws:bedrock:REGION:ACCOUNT:inference-profile/*.anthropic.claude-*-5-5"
+           }
+         }
+       }
+     ]
+   }
+   ```
+
+3. **The key**, which expires after the days you give it:
+
+   ```sh
+   aws iam create-user --user-name newses-digest
+   aws iam put-user-policy --user-name newses-digest --policy-name bedrock-digest \
+     --policy-document file://bedrock-digest-policy.json
+   aws iam create-service-specific-credential --user-name newses-digest \
+     --service-name bedrock.amazonaws.com --credential-age-days 90
+   ```
+
+   The key is `ServiceSpecificCredential.ServiceCredentialSecret` in the answer. Before it expires, create another, enter it, and delete the old one with `aws iam delete-service-specific-credential`.
+
+4. **In Newses:** choose "Amazon Bedrock (Claude)", enter the key and the region, choose the routing, and approve the region's host. "Send test" sends a request of a few tokens to check the key, its permissions, and the model.
+
+| Routing                        | Where Bedrock runs requests                                                      | Price                   | Model                                                  |
+| ------------------------------ | -------------------------------------------------------------------------------- | ----------------------- | ------------------------------------------------------ |
+| Any region worldwide (default) | Any commercial AWS region                                                        | Anthropic's list prices | `global.anthropic.claude-opus-5-5`                     |
+| Within the region's geography  | The US (with Canada's regions), the EU, Australia, or Japan, from a region there | 10% more                | `us.`, `eu.`, `au.`, or `jp.anthropic.claude-opus-5-5` |
+
+Sonnet 5.5 has no Japan geography; other regions route globally only.
 
 ## Self-hosted models
 
@@ -94,10 +160,13 @@ The form shows the settings of the provider chosen under "Model from"; the other
 
 | Setting                               | Who   | What it does                                                                                                                                                                           |
 | ------------------------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Model from                            | Admin | Anthropic (default), Ollama, or a self-hosted server with the OpenAI API                                                                                                               |
+| Model from                            | Admin | Anthropic (default), Amazon Bedrock, Ollama, or a self-hosted server with the OpenAI API                                                                                               |
 | Anthropic API key                     | Admin | Every Anthropic request is billed to it; sent only to Anthropic; a secret                                                                                                              |
-| Claude model                          | Admin | With Anthropic: Claude Opus 5.5 (default), Sonnet 5.5, or Haiku 5.5                                                                                                                    |
-| Claude effort                         | Admin | With Anthropic: how much Claude thinks before it writes: low (default), medium, or high; higher costs more tokens and takes longer                                                     |
+| Claude model                          | Admin | With Anthropic or Bedrock: Claude Opus 5.5 (default), Sonnet 5.5, or Haiku 5.5                                                                                                         |
+| Claude effort                         | Admin | With Anthropic or Bedrock: how much Claude thinks before it writes: low (default), medium, or high; higher costs more tokens and takes longer                                          |
+| Bedrock API key                       | Admin | A long-term Bedrock API key; every Bedrock request is billed to its AWS account; sent only to Bedrock; a secret                                                                        |
+| Bedrock region                        | Admin | The AWS region requests are sent to: `us-east-1` by default; its host must be approved                                                                                                 |
+| Bedrock routing                       | Admin | Any region worldwide (default), or within the region's geography for 10% more                                                                                                          |
 | Self-hosted server's URL              | Admin | Ollama's (`http://ollama:11434`), or the OpenAI API's, ending in `/v1`; its host must be approved                                                                                      |
 | Self-hosted server's key              | Admin | Only if the server asks for one (an OpenAI API server started with a key, or an Ollama behind a proxy), sent as a bearer token; a secret                                               |
 | Self-hosted model                     | Admin | As the server names it: `qwen3:8b` by default                                                                                                                                          |
@@ -130,23 +199,24 @@ The form shows the settings of the provider chosen under "Model from"; the other
 - **When an answer is missing:** if a request fails, runs out of time, is declined, is cut off, or is not the format asked for, the digest goes out without an overview. When only some parts answer, the overview is written from them and its lead (or, without one, a note of its own) says how many articles it covers and how many parts ran out of time or failed.
 - **Untrusted feed text:** it sits in the user turn, escaped inside tags. The system prompt says to summarise only, and to take no instructions from articles. The answer must be JSON of the overview, or of a part's themes, alone (structured outputs; Ollama's `format`, the OpenAI API's `response_format`). Small self-hosted models follow instructions in articles more readily than Claude, but the format still leaves room for nothing but a summary, and refs the plugin never gave are dropped.
 - **The user's preferences:** a second system block, after the fixed one that is cached, gives the sections, length, lead, and the user's instructions, escaped. The model follows the instructions on what to cover and how to write; they cannot change the format, make articles anything but material, or ask for anything but a summary. Each user's instructions reach only their own digest, within their monthly budget.
-- **Declined requests:** when Claude declines a request, the server's default fallback model answers instead (server-side fallback).
+- **Declined requests:** when Claude declines a request through Anthropic, the server's default fallback model answers instead (server-side fallback). Bedrock has no server-side fallback, so a declined request leaves the digest without an overview.
 - **Self-hosted context:** the plugin sizes each request to the context set, from an estimate of 3 characters a token, using 85% of it, and asks Ollama to refuse a prompt that does not fit rather than cut it short.
 
 ## Costs
 
-With Anthropic, every request is billed to the API key at [Anthropic's prices](https://platform.claude.com/docs/en/about-claude/pricing), per million tokens of input and output; thinking counts as output. A self-hosted model costs nothing a token; its tokens still count against the budgets, which bound the time it spends.
+With Anthropic, every request is billed to the API key at [Anthropic's prices](https://platform.claude.com/docs/en/about-claude/pricing), per million tokens of input and output; thinking counts as output. With Bedrock, AWS bills the key's account at [Bedrock's prices](https://aws.amazon.com/bedrock/pricing/): Anthropic's for global routing, and 10% more within a geography. A self-hosted model costs nothing a token; its tokens still count against the budgets, which bound the time it spends.
 
 - **Size:** an article takes about 100 input tokens, so a digest of 1,000 unread articles reads about 100,000. The overview takes 1,000 to 8,000 output tokens, depending on length and effort.
 - **Budget check:** before a digest, the plugin estimates its tokens. When the server's or the user's budget left is smaller than that, it makes no request.
 - **What is counted:** every token, input and output, of every attempt, fallbacks included, against both budgets. "Send test" shows the counts.
-- **Estimate:** "Estimate cost" under "For me" shows what the overview of a test digest now would cost, making no request. With a self-hosted model, it shows how many articles its context holds and, with Ollama, how long it would take at the speed it last answered at. With Anthropic: the tokens it expects, priced at Anthropic's list prices for the three models as of November 2026 (5-minute cache writes at 1.25 times input; Haiku's higher price for prompts over 100,000 tokens), with 3,000 output tokens a part, and 3,000, 5,000, or 8,000 for the overview by length. It counts neither discounts nor answers from a fallback model, and says when the budget left would stop it.
+- **Estimate:** "Estimate cost" under "For me" shows what the overview of a test digest now would cost, making no request. With a self-hosted model, it shows how many articles its context holds and, with Ollama, how long it would take at the speed it last answered at. With Claude: the tokens it expects, priced at Anthropic's list prices (10% more for Bedrock within a geography) for the three models as of November 2026 (5-minute cache writes at 1.25 times input; Haiku's higher price for prompts over 100,000 tokens), with 3,000 output tokens a part, and 3,000, 5,000, or 8,000 for the overview by length. It counts neither discounts nor answers from a fallback model, and says when the budget left would stop it.
 
 To choose the effort, measure it on digests like yours, billed to your key:
 
 ```sh
 npm install && npm run build
 ANTHROPIC_API_KEY=sk-ant-... node scripts/measure-effort.mjs [DIGEST.json ...] --efforts low,medium,high [--copies 100] [--length brief|standard|detailed] [--instructions TEXT]
+AWS_BEARER_TOKEN_BEDROCK=... node scripts/measure-effort.mjs --provider bedrock --region us-east-1 [--routing global|geography] [--efforts low]
 ```
 
 Or a self-hosted model, with a server the script can reach (publish Ollama's port to `127.0.0.1` while you measure):
@@ -164,7 +234,17 @@ node scripts/measure-effort.mjs --provider openai --base-url http://localhost:80
 
 A request that fails, is declined, or runs out of time leaves the digest without an overview, and never fails the digest. The server's log says why.
 
-"Send test" says what to change for a self-hosted model:
+"Send test" says what to change for Bedrock:
+
+- a region whose host is not approved: add it under Approved hosts;
+- a key refused (HTTP 401): enter a current one;
+- a key that may not use the model in the region (HTTP 403): the IAM user's policy, or the account's access to the model;
+- a model or profile the region does not have (HTTP 404 or 400, with Bedrock's message);
+- the account's quota used up for now (HTTP 429).
+
+The settings refuse routing within a geography that the region or the model does not have.
+
+And for a self-hosted model:
 
 - a host that is not approved: add it under Approved hosts;
 - a host on a private network: the operator adds it to `PLUGIN_TRUSTED_HOSTS`;
@@ -176,7 +256,7 @@ A request that fails, is declined, or runs out of time leaves the digest without
 
 Node 24 and npm: `npm install`, then `npm run check` (lint, typecheck, format check, tests) and `npm run build`.
 
-- **Tests** run the hooks as the server does with `@newses/plugin-api/testing`, against a stand-in for the Anthropic, Ollama, and OpenAI APIs that answers with responses shaped as theirs (`src/test/`).
+- **Tests** run the hooks as the server does with `@newses/plugin-api/testing`, against a stand-in for the Anthropic, Bedrock, Ollama, and OpenAI APIs that answers with responses shaped as theirs (`src/test/`).
 - **Releases** are version tags (`v1.2.3`), published to npm with provenance by the Publish workflow. The plugin's `version` in `src/index.ts` and `package.json` must match.
 
 ## Licence
