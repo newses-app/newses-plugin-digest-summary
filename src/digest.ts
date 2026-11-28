@@ -156,11 +156,23 @@ const articleTokens = (article: FeedArticles['articles'][number]) =>
     `<article ref="${article.ref}"><title>${article.title}</title><start>${article.excerpt ?? ''}</start>`,
   );
 
+/** Of the share a part aims at, how far over it a feed may go to stay whole in the part. */
+const PART_STRETCH = 1.1;
+
 /**
- * Feeds packed into parts of about `limit` tokens, each feed's articles together where they fit;
- * a feed larger than a part is split across parts.
+ * Feeds packed, in order, into as few parts of at most `limit` tokens as they take, each part
+ * about the same size: the articles' tokens shared evenly between them. A feed joins a part whole
+ * when that keeps it within `PART_STRETCH` of its share; otherwise its articles fill the part to
+ * its share and go on in the next. Every part but the last reaches its share, so there are never
+ * more parts than the fewest the articles take.
  */
 export function partsOf(feeds: readonly FeedArticles[], limit: number): FeedArticles[][] {
+  const tokensOf = (articles: readonly FeedArticles['articles'][number][]) =>
+    articles.reduce((sum, article) => sum + articleTokens(article), 0);
+  const total = feeds.reduce((sum, feed) => sum + tokensOf(feed.articles), 0);
+  const count = Math.max(1, Math.ceil(total / limit));
+  const share = Math.ceil(total / count);
+  const stretch = Math.min(limit, Math.floor(share * PART_STRETCH));
   const parts: FeedArticles[][] = [];
   let part: FeedArticles[] = [];
   let size = 0;
@@ -170,11 +182,17 @@ export function partsOf(feeds: readonly FeedArticles[], limit: number): FeedArti
     size = 0;
   };
   for (const feed of feeds) {
-    const tokens = feed.articles.reduce((sum, article) => sum + articleTokens(article), 0);
-    if (size > 0 && size + tokens > limit) close();
+    const tokens = tokensOf(feed.articles);
+    if (size + tokens <= stretch) {
+      part.push(feed);
+      size += tokens;
+      if (size >= share) close();
+      continue;
+    }
     let piece: FeedArticles = { feed: feed.feed, articles: [] };
     for (const article of feed.articles) {
       const cost = articleTokens(article);
+      // One article larger than a part's room still goes in a part of its own.
       if (size > 0 && size + cost > limit) {
         if (piece.articles.length > 0) part.push(piece);
         close();
@@ -182,6 +200,11 @@ export function partsOf(feeds: readonly FeedArticles[], limit: number): FeedArti
       }
       piece.articles.push(article);
       size += cost;
+      if (size >= share) {
+        part.push(piece);
+        close();
+        piece = { feed: feed.feed, articles: [] };
+      }
     }
     if (piece.articles.length > 0) part.push(piece);
   }

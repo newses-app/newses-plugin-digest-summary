@@ -454,6 +454,14 @@ const many = (feed: DigestEntry['feed'], from: number, count: number) =>
     }),
   );
 
+/** Articles the first part of a digest read by Claude in parts holds. */
+const firstPartOf = (entries: DigestEntry[]) =>
+  planOf(
+    digestOf(entries),
+    instanceSettings.parse(SETTINGS),
+    userSettings.parse({}),
+  )?.parts?.[0]?.reduce((n, piece) => n + piece.articles.length, 0) ?? 0;
+
 /** A part's answer, the overview's points, and its sections, of the tech feed's first report. */
 const chipsPart = partAnswer([
   { section: 'Technology', themes: [{ theme: 'Chips', articles: 150, refs: ['a1'] }] },
@@ -464,45 +472,67 @@ const chipsSections = [
 ];
 
 describe('large digests', () => {
-  it('packs feeds into parts, splitting only a feed larger than a part', () => {
-    const feeds = [
-      {
-        feed: 'A',
-        articles: Array.from({ length: 3 }, () => ({
-          ref: 'a1',
-          title: 'a',
-          excerpt: 'x'.repeat(300),
-        })),
-      },
-      {
-        feed: 'B',
-        articles: Array.from({ length: 2 }, () => ({
-          ref: 'a1',
-          title: 'b',
-          excerpt: 'x'.repeat(300),
-        })),
-      },
-      {
-        feed: 'C',
-        articles: Array.from({ length: 7 }, () => ({
-          ref: 'a1',
-          title: 'c',
-          excerpt: 'x'.repeat(300),
-        })),
-      },
-    ];
-    const size = estimateTokens(
-      `<article ref="a1"><title>a</title><start>${'x'.repeat(300)}</start>`,
-    );
-    const parts = partsOf(feeds, size * 5);
-    expect(parts.map((part) => part.map((piece) => [piece.feed, piece.articles.length]))).toEqual([
+  /** A feed of `count` articles of the same size. */
+  const feedOf = (feed: string, count: number) => ({
+    feed,
+    articles: Array.from({ length: count }, () => ({
+      ref: 'a1',
+      title: 'a',
+      excerpt: 'x'.repeat(300),
+    })),
+  });
+  const size = estimateTokens(
+    `<article ref="a1"><title>a</title><start>${'x'.repeat(300)}</start>`,
+  );
+  const shape = (parts: ReturnType<typeof partsOf>) =>
+    parts.map((part) => part.map((piece) => [piece.feed, piece.articles.length]));
+
+  it('packs feeds into as few parts as they take, of about the same size', () => {
+    // 12 articles, 5 a part at most: 3 parts of 4, feed B going on in the next part.
+    expect(shape(partsOf([feedOf('A', 3), feedOf('B', 2), feedOf('C', 7)], size * 5))).toEqual([
       [
         ['A', 3],
-        ['B', 2],
+        ['B', 1],
       ],
-      [['C', 5]],
-      [['C', 2]],
+      [
+        ['B', 1],
+        ['C', 3],
+      ],
+      [['C', 4]],
     ]);
+  });
+
+  it('keeps a feed whole when it stays within a tenth over its part’s share', () => {
+    // 20 articles, 10 a part at most: 2 parts of 10; B's 1 joins A's 9 whole, as does D's 1.
+    expect(
+      shape(partsOf([feedOf('A', 9), feedOf('B', 1), feedOf('C', 9), feedOf('D', 1)], size * 10)),
+    ).toEqual([
+      [
+        ['A', 9],
+        ['B', 1],
+      ],
+      [
+        ['C', 9],
+        ['D', 1],
+      ],
+    ]);
+  });
+
+  it('leaves no part nearly empty when a small feed comes before a large one', () => {
+    // As a real digest came: 2 articles, then 78 of one feed, then many small feeds.
+    const feeds = [
+      feedOf('Science', 2),
+      feedOf('Post', 78),
+      feedOf('Week', 37),
+      ...Array.from({ length: 30 }, (_, i) => feedOf(`Small ${String(i)}`, 4)),
+    ];
+    const limit = size * 60;
+    const parts = partsOf(feeds, limit);
+    const sizes = parts.map((part) => part.reduce((n, piece) => n + piece.articles.length, 0));
+    expect(sizes.reduce((a, b) => a + b, 0)).toBe(237);
+    expect(parts).toHaveLength(Math.ceil(237 / 60));
+    expect(Math.min(...sizes)).toBeGreaterThanOrEqual(Math.max(...sizes) / 2);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(60);
   });
 
   it('reads a digest too large for one request in parts, then writes the overview from their themes', async () => {
@@ -606,14 +636,14 @@ Write: an overview of this daily digest. The digest has 300 unread articles.
       answered(overviewAnswer('Chips.', chipsPoints), TOKENS),
     );
     const { value, context } = await run(digestOf(entries));
+    const first = firstPartOf(entries);
     expect(value).toEqual({
-      overview:
-        'Chips.\n\nThis overview covers 150 of 300 articles: of the 2 parts they were read in, 1 failed.',
+      overview: `Chips.\n\nThis overview covers ${String(first)} of 300 articles: of the 2 parts they were read in, 1 failed.`,
       sections: chipsSections,
     });
     expect(outcomeOf(context.logs)).toBe('partial');
     expect(userTurn(api.messageBodies[2])).toBe(`Language: en
-Write: an overview of this daily digest. The digest has 300 unread articles; these themes are from 150 of them.
+Write: an overview of this daily digest. The digest has 300 unread articles; these themes are from ${String(first)} of them.
 
 <parts>
 <part number="1">
@@ -634,7 +664,9 @@ Write: an overview of this daily digest. The digest has 300 unread articles; the
       answered(overviewAnswer('Lead', chipsPoints), TOKENS),
     );
     const { value } = await run(digestOf(entries), { userSettings: { lead: false } });
-    expect(value?.overview).toMatch(/^This overview covers 150 of 300 articles/);
+    expect(value?.overview).toMatch(
+      new RegExp(`^This overview covers ${String(firstPartOf(entries))} of 300 articles`),
+    );
     expect(value?.sections).toEqual(chipsSections);
   });
 
@@ -666,8 +698,7 @@ Write: an overview of this daily digest. The digest has 300 unread articles; the
       now: () => new Date(),
     });
     expect(result).toEqual({
-      overview:
-        'Chips.\n\nThis overview covers 150 of 450 articles: of the 3 parts they were read in, 1 ran out of time and 1 failed.',
+      overview: `Chips.\n\nThis overview covers ${String(firstPartOf(entries))} of 450 articles: of the 3 parts they were read in, 1 ran out of time and 1 failed.`,
       sections: chipsSections,
       outcome: 'partial',
     });
