@@ -4,7 +4,7 @@
 // request and says what to enter in Newses. It shows what it will change and asks first. Rerun
 // it to rotate the key: it keeps the user, renews its policy, and offers to delete the old key.
 //
-//   npm run build && node scripts/bedrock-setup.mjs [--profile NAME] [--region us-east-1]
+//   pnpm build && node scripts/bedrock-setup.mjs [--profile NAME] [--region us-east-1]
 //     [--routing global|geography] [--model claude-opus-5-5] [--user newses-digest] [--days 90]
 //     [--ssm NAME | --no-ssm] [--no-check] [--yes]
 //
@@ -20,7 +20,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { parseArgs } from 'node:util';
 
-const usage = `Usage: node scripts/bedrock-setup.mjs [options]   (after npm run build)
+const usage = `Usage: node scripts/bedrock-setup.mjs [options]   (after pnpm build)
 
 Sets up Claude on Amazon Bedrock for the digest summary plugin: model access, an IAM user
 allowed to invoke only the Claude models, and a Bedrock API key that expires. Asks for each
@@ -80,7 +80,7 @@ try {
     ...(await import('../dist/providers/bedrock.js')),
   };
 } catch {
-  die('build the plugin first: npm run build');
+  die('build the plugin first: pnpm build');
 }
 const {
   BEDROCK_GEOGRAPHIES,

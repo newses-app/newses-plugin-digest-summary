@@ -3,7 +3,7 @@
 // long it took, how many articles it read, and what it wrote: the lead, then each section's
 // points with the titles of the articles they cite. Every Claude run is billed to the key.
 //
-//   npm run build && ANTHROPIC_API_KEY=sk-ant-... node scripts/measure-effort.mjs [DIGEST.json ...]
+//   pnpm build && ANTHROPIC_API_KEY=sk-ant-... node scripts/measure-effort.mjs [DIGEST.json ...]
 //     [--efforts low,medium,high] [--model claude-opus-5-5] [--copies N]
 //     [--length brief|standard|detailed] [--instructions TEXT]
 //
