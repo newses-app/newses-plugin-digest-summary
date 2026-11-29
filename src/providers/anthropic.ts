@@ -1,6 +1,8 @@
 import Anthropic from '@anthropic-ai/sdk';
+import { english, type Say } from '../messages.js';
 import type { InstanceSettings } from '../settings.js';
 import { tokensOf } from '../usage.js';
+import { withDetail } from './http.js';
 import type { Asked, AskRequest, Provider } from './types.js';
 
 /** The API's host, which an admin approves for the plugin. */
@@ -50,21 +52,20 @@ export function finalText(content: readonly { type: string; text?: string }[]): 
     .join('');
 }
 
-/** An API failure as people read it, without anything from the request. */
-export function failureText(error: unknown): string {
-  if (error instanceof Anthropic.AuthenticationError)
-    return 'The API key was refused (HTTP 401): check it in the server’s settings';
-  if (error instanceof Anthropic.PermissionDeniedError)
-    return 'The API key may not use this model (HTTP 403)';
-  if (error instanceof Anthropic.NotFoundError) return 'The model was not found (HTTP 404)';
-  if (error instanceof Anthropic.RateLimitError) return 'Rate limited by the API (HTTP 429)';
-  if (error instanceof Anthropic.APIConnectionTimeoutError) return 'The API did not answer in time';
+/** An API failure as people read it, in their language, without anything from the request. */
+export function failureText(error: unknown, say: Say = english): string {
+  if (error instanceof Anthropic.AuthenticationError) return say('text.anthropic.unauthorized');
+  if (error instanceof Anthropic.PermissionDeniedError) return say('text.anthropic.forbidden');
+  if (error instanceof Anthropic.NotFoundError) return say('text.anthropic.notFound');
+  if (error instanceof Anthropic.RateLimitError) return say('text.anthropic.rateLimited');
+  if (error instanceof Anthropic.APIConnectionTimeoutError) return say('text.anthropic.timeout');
   if (error instanceof Anthropic.APIConnectionError)
-    return error.cause instanceof Error
-      ? `The API could not be reached: ${error.cause.message}`
-      : 'The API could not be reached';
+    return withDetail(
+      say('text.anthropic.unreachable'),
+      error.cause instanceof Error ? error.cause.message : null,
+    );
   if (error instanceof Anthropic.APIError && error.status !== undefined)
-    return `The API answered HTTP ${String(error.status)}`;
+    return say('text.anthropic.status', { status: String(error.status) });
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -128,11 +129,12 @@ export function messagesProvider(options: {
 export function anthropicProvider(
   settings: Pick<InstanceSettings, 'apiKey' | 'model' | 'effort'>,
   fetch: typeof globalThis.fetch,
+  say: Say = english,
 ): Provider {
   const client = clientFor({ baseURL: `https://${API_HOST}`, apiKey: settings.apiKey }, fetch);
   return messagesProvider({
     name: 'anthropic',
-    label: `${settings.model} at ${settings.effort} effort`,
+    label: say(`text.label.claude.${settings.effort}`, { model: settings.model }),
     client,
     model: settings.model,
     effort: settings.effort,
@@ -141,9 +143,9 @@ export function anthropicProvider(
       try {
         await client.models.retrieve(settings.model, null, { signal });
       } catch (error) {
-        return { ok: false, message: failureText(error) };
+        return { ok: false, message: failureText(error, say) };
       }
-      return { ok: true, message: `The API key works with ${settings.model}.` };
+      return { ok: true, message: say('text.anthropic.works', { model: settings.model }) };
     },
   });
 }

@@ -1,7 +1,8 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { BEDROCK_GEOGRAPHIES, geographyOf, type InstanceSettings } from '../settings.js';
+import { english, type Say } from '../messages.js';
+import { geographyOf, type InstanceSettings } from '../settings.js';
 import { clientFor, messagesProvider } from './anthropic.js';
-import { reachText } from './http.js';
+import { reachText, withDetail } from './http.js';
 import type { Provider } from './types.js';
 
 /**
@@ -41,12 +42,10 @@ export function bedrockModel(settings: BedrockSettings): string {
 }
 
 /** Where requests may run, for the messages: `in us-east-1`, `in eu-west-1, within the EU`. */
-function whereOf(settings: BedrockSettings): string {
+function whereOf(settings: BedrockSettings, say: Say): string {
   const geography =
     settings.bedrockRouting === 'geography' ? geographyOf(settings.bedrockRegion) : null;
-  return geography
-    ? `in ${settings.bedrockRegion}, within ${BEDROCK_GEOGRAPHIES[geography].name}`
-    : `in ${settings.bedrockRegion}`;
+  return say(`text.where.${geography ?? 'region'}`, { region: settings.bedrockRegion });
 }
 
 /** The message in an error's body: AWS's `{message}`, or the Messages API's `{error: {message}}`. */
@@ -69,36 +68,44 @@ function detailOf(body: unknown): string | null {
  * user may not do; or the user's policy does not allow it, such as one written for another region.
  */
 function deniedText(
-  detail: string,
+  detail: string | null,
   settings: BedrockSettings,
   where: string,
-  said: string,
+  say: Say,
 ): string {
-  if (/not available for this account/i.test(detail))
-    return `The AWS account may not use ${settings.model} on Bedrock yet (HTTP 403): AWS holds some models back from new or little-used accounts. Choose another model, or ask AWS Support to enable it`;
-  if (/marketplace/i.test(detail))
-    return `The AWS account has not turned on ${settings.model} (HTTP 403): an AWS admin turns it on once, as the plugin's README says, since the key may not${said}`;
-  if (/not authorized to perform/i.test(detail))
-    return `The Bedrock API key's IAM user may not invoke ${settings.model} ${where} (HTTP 403): its policy needs bedrock:InvokeModel on ${settings.bedrockRegion}'s inference profiles, and bedrock:CallWithBearerToken${said}`;
-  return `The Bedrock API key may not use ${settings.model} ${where} (HTTP 403): its IAM user needs bedrock:InvokeModel and bedrock:CallWithBearerToken, and the AWS account access to the model${said}`;
+  const params = { model: settings.model, where, region: settings.bedrockRegion };
+  if (/not available for this account/i.test(detail ?? ''))
+    return say('text.bedrock.unavailable', params);
+  if (/marketplace/i.test(detail ?? ''))
+    return withDetail(say('text.bedrock.marketplace', params), detail);
+  if (/not authorized to perform/i.test(detail ?? ''))
+    return withDetail(say('text.bedrock.notAuthorized', params), detail);
+  return withDetail(say('text.bedrock.denied', params), detail);
 }
 
-/** A Bedrock failure as people read it, saying what to change, without anything from the request. */
-export function bedrockFailureText(error: unknown, settings: BedrockSettings): string {
+/**
+ * A Bedrock failure as people read it, in their language, saying what to change, without
+ * anything from the request; what Bedrock said stays as it said it.
+ */
+export function bedrockFailureText(
+  error: unknown,
+  settings: BedrockSettings,
+  say: Say = english,
+): string {
   const host = bedrockHost(settings.bedrockRegion);
-  const where = whereOf(settings);
-  if (error instanceof Anthropic.APIConnectionTimeoutError) return `${host} did not answer in time`;
-  if (error instanceof Anthropic.APIConnectionError) return reachText(error.cause ?? error, host);
+  const where = whereOf(settings, say);
+  if (error instanceof Anthropic.APIConnectionTimeoutError)
+    return say('text.reach.timeout', { host });
+  if (error instanceof Anthropic.APIConnectionError)
+    return reachText(error.cause ?? error, host, say);
   if (error instanceof Anthropic.APIError && error.status !== undefined) {
     const detail = detailOf(error.error);
-    const said = detail ? `: ${detail}` : '';
-    if (error.status === 401)
-      return 'Bedrock refused the API key (HTTP 401): check it in the server’s settings';
-    if (error.status === 403) return deniedText(detail ?? '', settings, where, said);
-    if (error.status === 404) return `Bedrock has no ${settings.model} ${where} (HTTP 404)${said}`;
-    if (error.status === 429)
-      return `Rate limited by Bedrock (HTTP 429): the account’s quota for ${settings.model} ${where} is used up for now`;
-    return `Bedrock answered HTTP ${String(error.status)}${said}`;
+    const params = { model: settings.model, where };
+    if (error.status === 401) return say('text.bedrock.unauthorized');
+    if (error.status === 403) return deniedText(detail, settings, where, say);
+    if (error.status === 404) return withDetail(say('text.bedrock.notFound', params), detail);
+    if (error.status === 429) return say('text.bedrock.rateLimited', params);
+    return withDetail(say('text.bedrock.status', { status: String(error.status) }), detail);
   }
   return error instanceof Error ? error.message : String(error);
 }
@@ -111,6 +118,7 @@ export function bedrockFailureText(error: unknown, settings: BedrockSettings): s
 export function bedrockProvider(
   settings: BedrockSettings,
   fetch: typeof globalThis.fetch,
+  say: Say = english,
 ): Provider {
   const client = clientFor(
     {
@@ -121,10 +129,10 @@ export function bedrockProvider(
     fetch,
   );
   const model = bedrockModel(settings);
-  const where = whereOf(settings);
+  const where = whereOf(settings, say);
   return messagesProvider({
     name: 'bedrock',
-    label: `${settings.model} at ${settings.effort} effort on Bedrock ${where}`,
+    label: say(`text.label.bedrock.${settings.effort}`, { model: settings.model, where }),
     client,
     model,
     effort: settings.effort,
@@ -143,9 +151,9 @@ export function bedrockProvider(
           { signal, timeout: 20_000, maxRetries: 0 },
         );
       } catch (error) {
-        return { ok: false, message: bedrockFailureText(error, settings) };
+        return { ok: false, message: bedrockFailureText(error, settings, say) };
       }
-      return { ok: true, message: `The Bedrock API key works with ${model} ${where}.` };
+      return { ok: true, message: say('text.bedrock.works', { model, where }) };
     },
   });
 }

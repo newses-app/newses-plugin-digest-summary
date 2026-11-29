@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { english, numbers, type Say } from '../messages.js';
 import type { InstanceSettings } from '../settings.js';
 import { errorDetail, isTimeout, reachText, requestJson, ServerError, trimmed } from './http.js';
 import type { Asked, AskRequest, Provider } from './types.js';
@@ -20,8 +21,6 @@ const showAnswer = z.object({
   capabilities: z.array(z.string()).optional(),
 });
 
-const formatted = (n: number) => new Intl.NumberFormat('en').format(n);
-
 /** The longest context a model was trained for, from `/api/show`'s `<architecture>.context_length`. */
 function trainedContext(info: Record<string, unknown> | undefined): number | null {
   const entry = Object.entries(info ?? {}).find(([key]) => key.endsWith('.context_length'));
@@ -40,7 +39,10 @@ export function ollamaProvider(
     'baseUrl' | 'localApiKey' | 'localModel' | 'contextTokens' | 'parallelRequests' | 'thinking'
   >,
   fetch: typeof globalThis.fetch,
+  say: Say = english,
+  language = 'en',
 ): Provider {
+  const formatted = (n: number) => numbers(language).format(n);
   const base = trimmed(settings.baseUrl ?? '');
   const host = base ? new URL(base).host : 'the Ollama server';
   const model = settings.localModel;
@@ -49,7 +51,7 @@ export function ollamaProvider(
     : {};
   return {
     name: 'ollama',
-    label: `${model} on Ollama`,
+    label: say('text.label.ollama', { model }),
     capacity: {
       kind: 'context',
       contextTokens: settings.contextTokens,
@@ -110,7 +112,7 @@ export function ollamaProvider(
       };
     },
     async check(signal) {
-      if (!base) return { ok: false, message: 'Set the URL of the Ollama server.' };
+      if (!base) return { ok: false, message: say('text.ollama.noUrl') };
       let shown: z.infer<typeof showAnswer>;
       try {
         const { status, body } = await requestJson(fetch, `${base}/api/show`, {
@@ -121,24 +123,32 @@ export function ollamaProvider(
         if (status === 404)
           return {
             ok: false,
-            message: `${model} is not on the Ollama server at ${host}: pull it there with \`ollama pull ${model}\`.`,
+            message: say('text.ollama.missingModel', { model, host }),
           };
         if (status !== 200) throw new ServerError(status, errorDetail(body));
         shown = showAnswer.parse(body);
       } catch (error) {
-        return { ok: false, message: reachText(error, host) };
+        return { ok: false, message: reachText(error, host, say) };
       }
       const trained = trainedContext(shown.model_info);
       if (trained !== null && settings.contextTokens > trained)
         return {
           ok: false,
-          message: `${model} takes at most ${formatted(trained)} tokens of context, fewer than the ${formatted(settings.contextTokens)} set: lower Context.`,
+          message: say('text.ollama.contextTooLarge', {
+            model,
+            trained: formatted(trained),
+            context: formatted(settings.contextTokens),
+          }),
         };
       if (settings.thinking && shown.capabilities && !shown.capabilities.includes('thinking'))
-        return { ok: false, message: `${model} does not think: turn Thinking off.` };
+        return { ok: false, message: say('text.ollama.noThinking', { model }) };
       return {
         ok: true,
-        message: `Ollama at ${host} has ${model}, with ${formatted(settings.contextTokens)} tokens of context.`,
+        message: say('text.ollama.works', {
+          host,
+          model,
+          context: formatted(settings.contextTokens),
+        }),
       };
     },
   };

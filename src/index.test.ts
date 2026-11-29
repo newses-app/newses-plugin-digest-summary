@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import type { DigestComposeInput, DigestEntry } from '@newses/plugin-api';
+import { type DigestComposeInput, type DigestEntry, pluginMessage } from '@newses/plugin-api';
 import {
   fixtureDigestEntry,
   MemoryStore,
@@ -8,8 +8,9 @@ import {
   runTest,
 } from '@newses/plugin-api/testing';
 import { describe, expect, it, vi } from 'vitest';
-import { compose, estimateTokens, PART_TOKENS, partsOf, planOf } from './digest.js';
+import { compose, estimateTokens, missingNote, PART_TOKENS, partsOf, planOf } from './digest.js';
 import plugin from './index.js';
+import { MESSAGES } from './messages.js';
 import {
   LENGTH_LIMITS,
   MERGE_SYSTEM,
@@ -777,6 +778,57 @@ describe('test', () => {
   });
 });
 
+describe('messages', () => {
+  it('has every message in every language', () => {
+    const english = Object.keys(MESSAGES.en).sort();
+    for (const [language, messages] of Object.entries(MESSAGES))
+      expect(Object.keys(messages).sort(), language).toEqual(english);
+  });
+
+  it("says what a test found, and what is wrong with settings, in the reader's language", async () => {
+    const { api, storage, userStorage } = setup();
+    await storage.set(MONTH, 1_234_567);
+    const { value } = await runTest(plugin, {
+      settings: SETTINGS,
+      fetch: api.fetch,
+      storage,
+      userStorage,
+      language: 'de',
+    });
+    expect(value.message).toBe(
+      'Der API-Schlüssel funktioniert mit claude-opus-5-5. Tokens in diesem Monat: deine 0 von 1.000.000, die des Servers 1.234.567 von 10.000.000.',
+    );
+    const [issue] =
+      instanceSettings.safeParse({ ...SETTINGS, provider: 'ollama' }).error?.issues ?? [];
+    expect(issue?.message).toBe('text.settings.baseUrl');
+    expect(pluginMessage(MESSAGES, 'es', issue?.message ?? '')).toBe(
+      'Un modelo propio necesita la URL de su servidor',
+    );
+  });
+
+  it("estimates, and says what an overview left out, in the reader's language", async () => {
+    const context = setup();
+    const { value } = await runAction(plugin, 'estimate', {
+      settings: SETTINGS,
+      fetch: context.api.fetch,
+      storage: context.storage,
+      userStorage: context.userStorage,
+      language: 'it',
+      digest: { ...digestOf([article(1, weather)]), language: 'it' },
+    });
+    expect(value.message).toMatch(
+      /^Un riepilogo di prova ora: 1 articolo in 1 richiesta a claude-opus-5-5 con impegno basso, circa [\d.]+ token, circa 0,\d\d\sUSD\. L'output è stimato\.$/,
+    );
+    const say = (key: string, params?: Record<string, string | number>) =>
+      pluginMessage(MESSAGES, 'it', key, params) ?? key;
+    expect(
+      missingNote({ read: 12_000, given: 30_000, parts: 3, timedOut: 1, failed: 1 }, say, 'it'),
+    ).toBe(
+      'Questa panoramica copre 12.000 articoli su 30.000: delle 3 parti in cui sono stati letti, per 1 il tempo è scaduto e 1 non sono riuscite.',
+    );
+  });
+});
+
 describe('estimate cost', () => {
   const estimateOf = (
     setup_: ReturnType<typeof setup>,
@@ -1265,11 +1317,11 @@ describe('estimate with a self-hosted model', () => {
     const first = await estimateNow();
     expect(context.api.requests).toEqual([]);
     expect(first).toMatch(
-      /^A test digest now: \d+ articles in 7 requests to qwen3:8b on Ollama, about [\d,]+ tokens: the newest \d+ of 300, as many as 16,384 tokens of context hold in 6 parts\. It runs on your own server, at no charge per token\.$/,
+      /^A test digest now: \d+ articles in 7 requests to qwen3:8b on Ollama, about [\d,]+ tokens\. It runs on your own server, at no charge per token\. Those are the newest \d+ of 300, as many as 16,384 tokens of context hold in 6 parts\.$/,
     );
     await context.storage.set('speed', { prompt: 2_000, output: 40 });
     expect(await estimateNow()).toMatch(
-      /at no charge per token\. At the speed it last answered at, it would take up to about \d+ minutes, longer than the 5 minutes a digest waits, so parts would be left out\.$/,
+      /hold in 6 parts\. At the speed it last answered at, it would take up to about \d+ minutes\. That is longer than the 5 minutes a digest waits, so parts would be left out\.$/,
     );
     await context.storage.set('speed', { prompt: 50_000, output: 5_000 });
     expect(await estimateNow()).toMatch(/it would take up to about 1 minute\.$/);
@@ -1333,7 +1385,15 @@ describe('Amazon Bedrock', () => {
     const issuesOf = (settings: Record<string, unknown>) =>
       instanceSettings
         .safeParse({ ...BEDROCK, ...settings })
-        .error?.issues.map((issue) => [issue.path[0], issue.message]);
+        .error?.issues.map((issue) => [
+          issue.path[0],
+          pluginMessage(
+            MESSAGES,
+            'en',
+            issue.message,
+            issue.code === 'custom' ? (issue.params as Record<string, string>) : {},
+          ) ?? issue.message,
+        ]);
     expect(issuesOf({ bedrockApiKey: undefined })).toEqual([
       ['bedrockApiKey', 'Bedrock needs an API key'],
     ]);

@@ -1,3 +1,4 @@
+import { english, type Say } from './messages.js';
 import type { InstanceSettings } from './settings.js';
 
 /** US dollars per million tokens of one kind. */
@@ -69,6 +70,10 @@ export function costOf(
 export const tokensIn = (requests: readonly RequestTokens[]) =>
   requests.reduce((sum, r) => sum + r.input + r.cacheWrite + r.cacheRead + r.output, 0);
 
-/** US dollars for a message: `about $0.95`, or `less than $0.01`. */
-export const dollars = (amount: number) =>
-  amount < 0.005 ? 'less than $0.01' : `about $${amount.toFixed(2)}`;
+/** US dollars for a message, in the reader's language: `about $0.95`, or `less than $0.01`. */
+export function dollars(amount: number, say: Say = english, language = 'en'): string {
+  const usd = new Intl.NumberFormat(language, { style: 'currency', currency: 'USD' });
+  return amount < 0.005
+    ? say('text.cost.under', { amount: usd.format(0.01) })
+    : say('text.cost.about', { amount: usd.format(amount) });
+}

@@ -1,3 +1,5 @@
+import { english, type Say } from '../messages.js';
+
 /*
  * Requests to a self-hosted model server through the hook's `fetch`, and their failures as
  * people read them. The server's `fetch` refuses hosts an admin has not approved, and private
@@ -13,6 +15,8 @@ export interface JsonAnswer {
 /** A model server's answer that was not a success, for the log and the test. */
 export class ServerError extends Error {
   readonly status: number;
+  /** What the server said, if anything. */
+  readonly detail: string | null;
   constructor(status: number, detail: string | null) {
     super(
       detail
@@ -21,8 +25,13 @@ export class ServerError extends Error {
     );
     this.name = 'ServerError';
     this.status = status;
+    this.detail = detail;
   }
 }
+
+/** A message, then what the other side said after a colon, if anything. */
+export const withDetail = (text: string, detail: string | null | undefined) =>
+  detail ? `${text}: ${detail}` : text;
 
 /** A URL without its trailing slashes, to append paths to. */
 export const trimmed = (base: string) => base.replace(/\/+$/, '');
@@ -74,20 +83,25 @@ export function errorDetail(body: unknown): string | null {
 export const isTimeout = (error: unknown) =>
   error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
 
-/** A failure reaching `host` as people read it, saying what to change where they can. */
-export function reachText(error: unknown, host: string): string {
-  if (error instanceof ServerError) return error.message;
-  if (isTimeout(error)) return `${host} did not answer in time`;
+/**
+ * A failure reaching `host` as people read it, in their language, saying what to change where
+ * they can; what the other side said stays as it said it.
+ */
+export function reachText(error: unknown, host: string, say: Say = english): string {
+  if (error instanceof ServerError)
+    return withDetail(say('text.reach.status', { status: error.status }), error.detail);
+  if (isTimeout(error)) return say('text.reach.timeout', { host });
   if (error instanceof TypeError) {
-    if (/not (an )?approved/.test(error.message))
-      return `${host} is not approved for this plugin: add it under Approved hosts`;
+    if (/not (an )?approved/.test(error.message)) return say('text.reach.notApproved', { host });
     const cause: unknown = error.cause;
     const code =
       typeof cause === 'object' && cause !== null && 'code' in cause ? String(cause.code) : null;
     if (/private address/.test(error.message) || code === 'blocked_address')
-      return `${host} is on a private network: the server's operator must add it to PLUGIN_TRUSTED_HOSTS`;
-    if (cause instanceof Error) return `${host} could not be reached: ${cause.message}`;
-    return `${host} could not be reached: ${error.message}`;
+      return say('text.reach.private', { host });
+    return withDetail(
+      say('text.reach.unreachable', { host }),
+      cause instanceof Error ? cause.message : error.message,
+    );
   }
   return error instanceof Error ? error.message : String(error);
 }
