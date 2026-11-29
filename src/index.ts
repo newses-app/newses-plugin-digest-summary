@@ -24,7 +24,7 @@ const OLLAMA_HOST = 'ollama';
 export default definePlugin({
   id: 'digest-summary',
   // Keep in step with package.json; a test checks they match.
-  version: '0.3.1',
+  version: '0.3.2',
   apiVersion: '^0.1.3',
   scopes: ['user'],
   hosts: [API_HOST, ...BEDROCK_HOST_REGIONS.map(bedrockHost), OLLAMA_HOST],

@@ -1,6 +1,6 @@
 {
   "name": "@newses/plugin-digest-summary",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "A Newses plugin that opens your email digest with an overview of the common themes of your unread articles, written by Claude, through Anthropic or Amazon Bedrock, or a self-hosted model (Ollama, llama.cpp, vLLM…)",
   "license": "AGPL-3.0-or-later",
   "repository": {
