@@ -1406,6 +1406,33 @@ describe('test with Bedrock', () => {
     ).toBe(
       'The Bedrock API key may not use claude-opus-5-5 in eu-west-1, within the EU (HTTP 403): its IAM user needs bedrock:InvokeModel and bedrock:CallWithBearerToken, and the AWS account access to the model: You don’t have access to the model.',
     );
+    api.messages.push({
+      status: 403,
+      error:
+        'anthropic.claude-haiku-5-5 is not available for this account. You can explore other available models on Amazon Bedrock. For additional access options, contact AWS Sales at https://aws.amazon.com/contact-us/sales-support/',
+    });
+    expect(
+      (await testWith(api, { bedrockRegion: 'us-east-2', model: 'claude-haiku-5-5' })).value
+        .message,
+    ).toBe(
+      'The AWS account may not use claude-haiku-5-5 on Bedrock yet (HTTP 403): AWS holds some models back from new or little-used accounts. Choose another model, or ask AWS Support to enable it',
+    );
+    api.messages.push({
+      status: 403,
+      error:
+        'Model access is denied due to IAM user or service role is not authorized to perform the required AWS Marketplace actions (aws-marketplace:ViewSubscriptions, aws-marketplace:Subscribe) to enable access to this model.',
+    });
+    expect((await testWith(api)).value.message).toMatch(
+      /^The AWS account has not turned on claude-opus-5-5 \(HTTP 403\): an AWS admin turns it on once/,
+    );
+    api.messages.push({
+      status: 403,
+      error:
+        'User: arn:aws:iam::123456789012:user/newses-digest is not authorized to perform: bedrock:InvokeModel on resource: arn:aws:bedrock:us-east-2:123456789012:inference-profile/global.anthropic.claude-opus-5-5',
+    });
+    expect((await testWith(api, { bedrockRegion: 'us-east-2' })).value.message).toMatch(
+      /^The Bedrock API key's IAM user may not invoke claude-opus-5-5 in us-east-2 \(HTTP 403\): its policy needs bedrock:InvokeModel on us-east-2's inference profiles, and bedrock:CallWithBearerToken: User: /,
+    );
     api.messages.push({ status: 429, error: 'Too many requests' });
     expect((await testWith(api)).value.message).toBe(
       'Rate limited by Bedrock (HTTP 429): the account’s quota for claude-opus-5-5 in us-east-1 is used up for now',

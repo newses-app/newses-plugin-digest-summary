@@ -4,7 +4,7 @@
 // request and says what to enter in Newses. It shows what it will change and asks first. Rerun
 // it to rotate the key: it keeps the user, renews its policy, and offers to delete the old key.
 //
-//   npm run build && node scripts/bedrock-setup.mjs [--profile NAME] [--region us-east-1]
+//   pnpm build && node scripts/bedrock-setup.mjs [--profile NAME] [--region us-east-1]
 //     [--routing global|geography] [--model claude-opus-5-5] [--user newses-digest] [--days 90]
 //     [--ssm NAME | --no-ssm] [--no-check] [--yes]
 //
@@ -20,7 +20,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { parseArgs } from 'node:util';
 
-const usage = `Usage: node scripts/bedrock-setup.mjs [options]   (after npm run build)
+const usage = `Usage: node scripts/bedrock-setup.mjs [options]   (after pnpm build)
 
 Sets up Claude on Amazon Bedrock for the digest summary plugin: model access, an IAM user
 allowed to invoke only the Claude models, and a Bedrock API key that expires. Asks for each
@@ -80,7 +80,7 @@ try {
     ...(await import('../dist/providers/bedrock.js')),
   };
 } catch {
-  die('build the plugin first: npm run build');
+  die('build the plugin first: pnpm build');
 }
 const {
   BEDROCK_GEOGRAPHIES,
@@ -523,6 +523,22 @@ if (!values['no-check']) {
     await sleep(10_000);
   }
   console.log(result.ok ? ` ${result.message}` : `\n${result.message}`);
+  // AWS holds back models from the account one by one, so the others may work meanwhile.
+  if (!result.ok && result.message.startsWith('The AWS account may not use')) {
+    console.log('Checking the other models…');
+    for (const other of MODELS.filter((each) => each !== model)) {
+      const otherSettings = instanceSettings.safeParse({ ...settings, model: other });
+      if (!otherSettings.success) {
+        console.log(`  ${other}: not within this geography`);
+        continue;
+      }
+      const otherResult = await bedrockProvider(
+        { ...otherSettings.data, bedrockApiKey: key },
+        globalThis.fetch,
+      ).check(AbortSignal.timeout(30_000));
+      console.log(`  ${other}: ${otherResult.ok ? 'works' : otherResult.message}`);
+    }
+  }
   if (!result.ok)
     console.log(
       'The key was created: once the cause is fixed, "Send test" in Newses checks it again.',

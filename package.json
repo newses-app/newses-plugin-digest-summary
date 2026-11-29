@@ -1,7 +1,7 @@
 {
   "name": "@newses/plugin-digest-summary",
   "version": "0.3.1",
-  "description": "A Newses plugin that opens your email digest with an overview of the common themes of your unread articles, written by Claude, through Anthropic or Amazon Bedrock, or a self-hosted model (Ollama, llama.cpp, vLLM\u2026)",
+  "description": "A Newses plugin that opens your email digest with an overview of the common themes of your unread articles, written by Claude, through Anthropic or Amazon Bedrock, or a self-hosted model (Ollama, llama.cpp, vLLM…)",
   "license": "AGPL-3.0-or-later",
   "repository": {
     "type": "git",
@@ -32,15 +32,16 @@
   "engines": {
     "node": ">=24"
   },
+  "packageManager": "pnpm@11.11.0",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc",
     "lint": "eslint .",
     "format": "prettier --write .",
     "test": "vitest run",
-    "check": "npm run lint && npm run typecheck && prettier --check . && npm test",
-    "prepublishOnly": "npm run check",
-    "prepack": "npm run build"
+    "check": "eslint . && tsc && prettier --check . && vitest run",
+    "prepublishOnly": "pnpm check",
+    "prepack": "tsc -p tsconfig.build.json"
   },
   "peerDependencies": {
     "@newses/plugin-api": "^0.1.3",

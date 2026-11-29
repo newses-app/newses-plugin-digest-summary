@@ -42,7 +42,7 @@ Claude on Bedrock is billed to an AWS account, through Bedrock's Messages API at
 In a checkout of this repository, `scripts/bedrock-setup.mjs` does steps 1 to 3, asking for the region, routing, IAM user, and how long the key lasts. It shows what it will change and asks first. It keeps the key in an SSM parameter of the region as a SecureString (`/newses/USER/bedrock-api-key`, `--ssm NAME`, or `--no-ssm`), and prints the command that reads it back. Then it checks the key with the plugin's own request and lists what to enter in Newses. Rerun it to replace the key: it keeps the user, offers to delete the earlier key, and at AWS's limit of 2 keys per user deletes one first. It needs the AWS CLI 2.27.42 or later, signed in to the account that pays, with permission to manage IAM users and Bedrock model access:
 
 ```sh
-npm install && npm run build
+pnpm install && pnpm build
 node scripts/bedrock-setup.mjs [--profile NAME] [--region us-east-1] [--routing global|geography] [--days 90]
 ```
 
@@ -214,7 +214,7 @@ With Anthropic, every request is billed to the API key at [Anthropic's prices](h
 To choose the effort, measure it on digests like yours, billed to your key:
 
 ```sh
-npm install && npm run build
+pnpm install && pnpm build
 ANTHROPIC_API_KEY=sk-ant-... node scripts/measure-effort.mjs [DIGEST.json ...] --efforts low,medium,high [--copies 100] [--length brief|standard|detailed] [--instructions TEXT]
 AWS_BEARER_TOKEN_BEDROCK=... node scripts/measure-effort.mjs --provider bedrock --region us-east-1 [--routing global|geography] [--efforts low]
 ```
@@ -238,7 +238,10 @@ A request that fails, is declined, or runs out of time leaves the digest without
 
 - a region whose host is not approved: add it under Approved hosts;
 - a key refused (HTTP 401): enter a current one;
-- a key that may not use the model in the region (HTTP 403): the IAM user's policy, or the account's access to the model;
+- a request denied (HTTP 403), with what to change:
+  - the account may not use the model yet: AWS holds some models back from new or little-used accounts, and only AWS Support can lift it, so choose another model meanwhile;
+  - the account has not turned the model on: `scripts/bedrock-setup.mjs` does, or step 1 of [Amazon Bedrock](#amazon-bedrock);
+  - the IAM user's policy does not allow it, such as a policy for another region: rerun `scripts/bedrock-setup.mjs` with the region Newses uses;
 - a model or profile the region does not have (HTTP 404 or 400, with Bedrock's message);
 - the account's quota used up for now (HTTP 429).
 
@@ -254,7 +257,7 @@ And for a self-hosted model:
 
 ## Development
 
-Node 24 and npm: `npm install`, then `npm run check` (lint, typecheck, format check, tests) and `npm run build`.
+Node 24 and [pnpm](https://pnpm.io/installation), which runs the version in `package.json`: `pnpm install`, then `pnpm check` (lint, typecheck, format check, tests) and `pnpm build`.
 
 - **Tests** run the hooks as the server does with `@newses/plugin-api/testing`, against a stand-in for the Anthropic, Bedrock, Ollama, and OpenAI APIs that answers with responses shaped as theirs (`src/test/`).
 - **Releases** are version tags (`v1.2.3`), published to npm with provenance by the Publish workflow. The plugin's `version` in `src/index.ts` and `package.json` must match.

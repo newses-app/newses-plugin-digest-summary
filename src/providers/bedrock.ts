@@ -63,6 +63,26 @@ function detailOf(body: unknown): string | null {
   return typeof message === 'string' && message ? message.slice(0, 200) : null;
 }
 
+/**
+ * Why Bedrock denied a request (HTTP 403), from its message: AWS holds the model back from the
+ * account, which only AWS can change; the account has not subscribed to the model, which the key's
+ * user may not do; or the user's policy does not allow it, such as one written for another region.
+ */
+function deniedText(
+  detail: string,
+  settings: BedrockSettings,
+  where: string,
+  said: string,
+): string {
+  if (/not available for this account/i.test(detail))
+    return `The AWS account may not use ${settings.model} on Bedrock yet (HTTP 403): AWS holds some models back from new or little-used accounts. Choose another model, or ask AWS Support to enable it`;
+  if (/marketplace/i.test(detail))
+    return `The AWS account has not turned on ${settings.model} (HTTP 403): an AWS admin turns it on once, as the plugin's README says, since the key may not${said}`;
+  if (/not authorized to perform/i.test(detail))
+    return `The Bedrock API key's IAM user may not invoke ${settings.model} ${where} (HTTP 403): its policy needs bedrock:InvokeModel on ${settings.bedrockRegion}'s inference profiles, and bedrock:CallWithBearerToken${said}`;
+  return `The Bedrock API key may not use ${settings.model} ${where} (HTTP 403): its IAM user needs bedrock:InvokeModel and bedrock:CallWithBearerToken, and the AWS account access to the model${said}`;
+}
+
 /** A Bedrock failure as people read it, saying what to change, without anything from the request. */
 export function bedrockFailureText(error: unknown, settings: BedrockSettings): string {
   const host = bedrockHost(settings.bedrockRegion);
@@ -74,8 +94,7 @@ export function bedrockFailureText(error: unknown, settings: BedrockSettings): s
     const said = detail ? `: ${detail}` : '';
     if (error.status === 401)
       return 'Bedrock refused the API key (HTTP 401): check it in the server’s settings';
-    if (error.status === 403)
-      return `The Bedrock API key may not use ${settings.model} ${where} (HTTP 403): its IAM user needs bedrock:InvokeModel and bedrock:CallWithBearerToken, and the AWS account access to the model${said}`;
+    if (error.status === 403) return deniedText(detail ?? '', settings, where, said);
     if (error.status === 404) return `Bedrock has no ${settings.model} ${where} (HTTP 404)${said}`;
     if (error.status === 429)
       return `Rate limited by Bedrock (HTTP 429): the account’s quota for ${settings.model} ${where} is used up for now`;
