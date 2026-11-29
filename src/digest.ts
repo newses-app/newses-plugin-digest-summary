@@ -26,6 +26,7 @@ import {
   sectionsFormat,
   sectionsOf,
 } from './prompts.js';
+import { counted, english, numbers, type Say } from './messages.js';
 import { costOf, dollars, premiumOf, type RequestTokens, tokensIn } from './prices.js';
 import {
   DEFAULT_SECTIONS,
@@ -409,10 +410,11 @@ function secondsAt(speed: Speed, planned: readonly RequestTokens[], parallel: nu
 }
 
 /**
- * What the overview of a digest is expected to cost, making no request, as plain text: how it
- * would be read, its tokens, and US dollars at list prices, or why it would add nothing. A
- * self-hosted model's has no price, but how many articles its context holds, and how long it
- * would take at the speed it last answered at.
+ * What the overview of a digest is expected to cost, making no request, as plain text in the
+ * reader's language (`say`, `language`; English by default): how it would be read, its tokens,
+ * and US dollars at list prices, or why it would add nothing. A self-hosted model's has no price,
+ * but how many articles its context holds, and how long it would take at the speed it last
+ * answered at.
  */
 export async function estimate(options: {
   provider: Pick<Provider, 'label' | 'capacity' | 'parallel'>;
@@ -422,43 +424,55 @@ export async function estimate(options: {
   storage: PluginStore;
   userStorage: PluginStore | null;
   now: () => Date;
+  say?: Say;
+  language?: string;
 }): Promise<string> {
   const { settings, provider } = options;
+  const say = options.say ?? english;
+  const language = options.language ?? 'en';
   const plan = planOf(options.input, settings, options.userSettings, provider.capacity);
-  if (!plan)
-    return "None of the test digest's articles are from feeds it reads, so it would add nothing.";
+  if (!plan) return say('text.estimate.nothing');
   const tokens = tokensIn(plan.planned);
   const left = await remaining(
     { instance: settings.monthlyTokens, user: settings.userMonthlyTokens },
     { instance: options.storage, user: options.userStorage },
     options.now(),
   );
-  const formatted = (n: number) => new Intl.NumberFormat('en').format(n);
+  const formatted = (n: number) => numbers(language).format(n);
   const count = plan.entries.length;
-  const articles = `${formatted(count)} ${count === 1 ? 'article' : 'articles'}`;
-  const requests = `${String(plan.planned.length)} ${plan.planned.length === 1 ? 'request' : 'requests'}`;
-  if (left < tokens)
-    return `A test digest now: ${articles}, about ${formatted(tokens)} tokens, more than the ${formatted(left)} left of this month's budget, so it would add nothing.`;
+  const sized = {
+    articles: counted(say, 'text.count.articles', count, language),
+    requests: counted(say, 'text.count.requests', plan.planned.length, language),
+    model: provider.label,
+    tokens: formatted(tokens),
+  };
+  if (left < tokens) return say('text.estimate.overBudget', { ...sized, left: formatted(left) });
   const { capacity } = provider;
   if (capacity.kind === 'grow')
-    return `A test digest now: ${articles} in ${requests} to ${provider.label}, about ${formatted(tokens)} tokens, ${dollars(costOf(settings.model, plan.planned, premiumOf(settings)))}. The output is estimated.`;
-  const held =
-    count < plan.chosen
-      ? `: the newest ${formatted(count)} of ${formatted(plan.chosen)}, as many as ${formatted(capacity.contextTokens)} tokens of context hold in ${String(plan.maxParts)} ${plan.maxParts === 1 ? 'request' : 'parts'}`
-      : '';
+    return say('text.estimate.claude', {
+      ...sized,
+      cost: dollars(costOf(settings.model, plan.planned, premiumOf(settings)), say, language),
+    });
+  const sentences = [say('text.estimate.selfHosted', sized)];
+  if (count < plan.chosen)
+    sentences.push(
+      say(`text.estimate.held.${plan.maxParts === 1 ? 'one' : 'other'}`, {
+        count: formatted(count),
+        chosen: formatted(plan.chosen),
+        context: formatted(capacity.contextTokens),
+        parts: formatted(plan.maxParts),
+      }),
+    );
   const speed = await speedOf(options.storage);
-  const minutes = speed
-    ? Math.max(1, Math.round(secondsAt(speed, plan.planned, provider.parallel) / 60))
-    : null;
-  const time =
-    minutes === null
-      ? ''
-      : ` At the speed it last answered at, it would take up to about ${String(minutes)} ${minutes === 1 ? 'minute' : 'minutes'}${
-          minutes * 60 > DIGEST_LIMITS.timeoutSeconds
-            ? `, longer than the ${String(DIGEST_LIMITS.timeoutSeconds / 60)} minutes a digest waits, so parts would be left out`
-            : ''
-        }.`;
-  return `A test digest now: ${articles} in ${requests} to ${provider.label}, about ${formatted(tokens)} tokens${held}. It runs on your own server, at no charge per token.${time}`;
+  if (speed) {
+    const minutes = Math.max(1, Math.round(secondsAt(speed, plan.planned, provider.parallel) / 60));
+    sentences.push(counted(say, 'text.estimate.minutes', minutes, language));
+    if (minutes * 60 > DIGEST_LIMITS.timeoutSeconds)
+      sentences.push(
+        say('text.estimate.tooLong', { limit: formatted(DIGEST_LIMITS.timeoutSeconds / 60) }),
+      );
+  }
+  return sentences.join(' ');
 }
 
 /** What a digest's overview ended as, and what it adds to the digest. */
@@ -488,6 +502,8 @@ export async function compose(options: {
   /** When the overview must be written by, in ms since the epoch. */
   deadline: number;
   now: () => Date;
+  /** What the overview says of itself, in the digest's language; English by default. */
+  say?: Say;
 }): Promise<Composed> {
   const { provider, settings, userSettings, input, storage, userStorage, logger, signal } = options;
   const plan = planOf(input, settings, userSettings, provider.capacity);
@@ -608,13 +624,17 @@ export async function compose(options: {
   const additions = additionsOf(overview, userSettings);
   if (answered.length === parts.length) return { ...additions, outcome: 'written' };
   const missed = found.filter((part) => typeof part === 'string');
-  const note = missingNote({
-    read: articleCount(answered.flat()),
-    given: entries.length,
-    parts: parts.length,
-    timedOut: missed.filter((outcome) => outcome === 'timed out').length,
-    failed: missed.filter((outcome) => outcome !== 'timed out').length,
-  });
+  const note = missingNote(
+    {
+      read: articleCount(answered.flat()),
+      given: entries.length,
+      parts: parts.length,
+      timedOut: missed.filter((outcome) => outcome === 'timed out').length,
+      failed: missed.filter((outcome) => outcome !== 'timed out').length,
+    },
+    options.say,
+    input.language,
+  );
   return {
     overview: additions.overview ? withNote(additions.overview, note) : note,
     sections: additions.sections,
@@ -640,21 +660,22 @@ async function pooled<T, R>(
   return results;
 }
 
-/** What an overview written from only some parts says of the rest. */
-export function missingNote(counts: {
-  read: number;
-  given: number;
-  parts: number;
-  timedOut: number;
-  failed: number;
-}): string {
-  const n = (count: number) => new Intl.NumberFormat('en').format(count);
+/** What an overview written from only some parts says of the rest, in the digest's language. */
+export function missingNote(
+  counts: { read: number; given: number; parts: number; timedOut: number; failed: number },
+  say: Say = english,
+  language = 'en',
+): string {
+  const n = (count: number) => numbers(language).format(count);
   const { timedOut, failed } = counts;
-  const why = [
-    timedOut > 0 && `${n(timedOut)} ran out of time`,
-    failed > 0 && `${n(failed)} failed`,
-  ].filter(Boolean);
-  return `This overview covers ${n(counts.read)} of ${n(counts.given)} articles: of the ${n(counts.parts)} parts they were read in, ${why.join(' and ')}.`;
+  const key = timedOut > 0 && failed > 0 ? 'both' : timedOut > 0 ? 'timedOut' : 'failed';
+  return say(`text.partial.${key}`, {
+    read: n(counts.read),
+    given: n(counts.given),
+    parts: n(counts.parts),
+    timedOut: n(timedOut),
+    failed: n(failed),
+  });
 }
 
 /** The overview with a last paragraph, within the digest's limit. */

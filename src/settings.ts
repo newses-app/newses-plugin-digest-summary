@@ -117,7 +117,7 @@ const ollamaOnly = { provider: ['ollama'] } as const;
 /**
  * What an admin sets for the server: who writes the overview and how it is reached, the model,
  * the budgets, and what users may add. Anthropic needs the API key; Bedrock, its own API key; a
- * self-hosted server, its URL.
+ * self-hosted server, its URL. Issues are message keys, shown in the admin's language.
  */
 export const instanceSettings = z
   .object({
@@ -151,14 +151,14 @@ export const instanceSettings = z
       context.addIssue({
         code: 'custom',
         path: ['apiKey'],
-        message: 'Anthropic needs an API key',
+        message: 'text.settings.apiKey',
       });
     if (settings.provider === 'bedrock') {
       if (!settings.bedrockApiKey)
         context.addIssue({
           code: 'custom',
           path: ['bedrockApiKey'],
-          message: 'Bedrock needs an API key',
+          message: 'text.settings.bedrockApiKey',
         });
       if (settings.bedrockRouting === 'geography') {
         const geography = geographyOf(settings.bedrockRegion);
@@ -166,7 +166,8 @@ export const instanceSettings = z
           context.addIssue({
             code: 'custom',
             path: ['bedrockRouting'],
-            message: `Bedrock routes requests from ${settings.bedrockRegion} only globally`,
+            message: 'text.settings.regionGlobal',
+            params: { region: settings.bedrockRegion },
           });
         else if (
           !(BEDROCK_GEOGRAPHIES[geography].models as readonly string[]).includes(settings.model)
@@ -174,7 +175,8 @@ export const instanceSettings = z
           context.addIssue({
             code: 'custom',
             path: ['bedrockRouting'],
-            message: `Bedrock has ${settings.model} within ${BEDROCK_GEOGRAPHIES[geography].name} only globally`,
+            message: `text.settings.modelGlobal.${geography}`,
+            params: { model: settings.model },
           });
       }
     }
@@ -182,7 +184,7 @@ export const instanceSettings = z
       context.addIssue({
         code: 'custom',
         path: ['baseUrl'],
-        message: 'A self-hosted model needs its server’s URL',
+        message: 'text.settings.baseUrl',
       });
   });
 

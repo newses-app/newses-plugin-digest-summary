@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { estimateTokens } from '../tokens.js';
+import { english, type Say } from '../messages.js';
 import type { InstanceSettings } from '../settings.js';
 import { errorDetail, isTimeout, reachText, requestJson, ServerError, trimmed } from './http.js';
 import type { Asked, AskRequest, Provider } from './types.js';
@@ -39,6 +40,7 @@ export function openaiProvider(
     'baseUrl' | 'localApiKey' | 'localModel' | 'contextTokens' | 'parallelRequests'
   >,
   fetch: typeof globalThis.fetch,
+  say: Say = english,
 ): Provider {
   const base = trimmed(settings.baseUrl ?? '');
   const host = base ? new URL(base).host : 'the server';
@@ -48,7 +50,7 @@ export function openaiProvider(
     : {};
   return {
     name: 'openai',
-    label: `${model} at ${host}`,
+    label: say('text.label.openai', { model, host }),
     capacity: { kind: 'context', contextTokens: settings.contextTokens, thinking: false },
     parallel: settings.parallelRequests,
     async ask(request: AskRequest): Promise<Asked> {
@@ -92,33 +94,35 @@ export function openaiProvider(
       return { ok: true, text, tokens };
     },
     async check(signal) {
-      if (!base) return { ok: false, message: 'Set the URL of the server, ending in /v1.' };
+      if (!base) return { ok: false, message: say('text.openai.noUrl') };
       let listed: z.infer<typeof models>;
       try {
         const { status, body } = await requestJson(fetch, `${base}/models`, { headers, signal });
         if (status === 401 || status === 403)
           return {
             ok: false,
-            message: `${host} refused the API key (HTTP ${String(status)}): check it in the server’s settings.`,
+            message: say('text.openai.refusedKey', { host, status }),
           };
         if (status !== 200) throw new ServerError(status, errorDetail(body));
         const parsed = models.safeParse(body);
         if (!parsed.success)
           return {
             ok: false,
-            message: `${host} did not list its models: check that the URL ends in /v1.`,
+            message: say('text.openai.noList', { host }),
           };
         listed = parsed.data;
       } catch (error) {
-        return { ok: false, message: reachText(error, host) };
+        return { ok: false, message: reachText(error, host, say) };
       }
       const ids = listed.data.map((entry) => entry.id);
       if (!ids.includes(model))
         return {
           ok: false,
-          message: `${host} has no model ${model}${ids.length ? `; it has ${ids.slice(0, 5).join(', ')}` : ''}.`,
+          message: ids.length
+            ? say('text.openai.noModelHas', { host, model, models: ids.slice(0, 5).join(', ') })
+            : say('text.openai.noModel', { host, model }),
         };
-      return { ok: true, message: `${host} has ${model}.` };
+      return { ok: true, message: say('text.openai.works', { host, model }) };
     },
   };
 }

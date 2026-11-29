@@ -1,6 +1,6 @@
 {
   "name": "@newses/plugin-digest-summary",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "A Newses plugin that opens your email digest with an overview of the common themes of your unread articles, written by Claude, through Anthropic or Amazon Bedrock, or a self-hosted model (Ollama, llama.cpp, vLLM…)",
   "license": "AGPL-3.0-or-later",
   "repository": {
@@ -44,12 +44,12 @@
     "prepack": "tsc -p tsconfig.build.json"
   },
   "peerDependencies": {
-    "@newses/plugin-api": "^0.1.3",
+    "@newses/plugin-api": "^0.1.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@newses/plugin-api": "^0.1.3",
+    "@newses/plugin-api": "^0.1.4",
     "@types/node": "^24.19.1",
     "eslint": "^10.12.0",
     "eslint-config-prettier": "^10.1.8",
