@@ -534,10 +534,12 @@ export async function compose(options: {
     maxTokens: number,
     by: number,
     thinking: boolean,
+    /** Ends at `by`, when requests share it; the request's own timer otherwise. */
+    time?: AbortSignal,
   ): Promise<Asked> => {
     // Whole milliseconds: AbortSignal.timeout refuses fractions.
     const left = Math.max(1, Math.floor(by - Date.now()));
-    const ownTime = AbortSignal.timeout(left);
+    const ownTime = time ?? AbortSignal.timeout(left);
     const asked = await provider.ask({
       system,
       prompt,
@@ -583,9 +585,11 @@ export async function compose(options: {
   }
 
   const partsBy = Date.now() + Math.floor((options.deadline - Date.now()) * PARTS_SHARE);
-  // A part not started by then runs out of time without a request.
+  // One timer ends the parts' time, and a part not started by then runs out of time without a
+  // request: timers can fire a little before Date.now() reaches their end.
+  const partsTime = AbortSignal.timeout(Math.max(1, partsBy - Date.now()));
   const found = await pooled(parts, provider.parallel, async (part) => {
-    if (Date.now() >= partsBy) return 'timed out';
+    if (partsTime.aborted) return 'timed out';
     const asked = await ask(
       [PART_SYSTEM, preferences.parts],
       partPrompt({ language, feeds: part }),
@@ -594,6 +598,7 @@ export async function compose(options: {
       partsBy,
       // Sorting articles into themes needs no thinking; writing the overview may.
       false,
+      partsTime,
     );
     if (!asked.ok) return asked.outcome;
     return (
