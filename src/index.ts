@@ -23,7 +23,7 @@ const OLLAMA_HOST = 'ollama';
 export default definePlugin({
   id: 'digest-summary',
   // Keep in step with package.json; a test checks they match.
-  version: '0.4.0',
+  version: '0.4.1',
   // context.language and context.message arrived in plugin API 0.1.4.
   apiVersion: '^0.1.4',
   scopes: ['user'],
